@@ -1,0 +1,17 @@
+{
+  "provenance": {
+    "source": "synthetic",
+    "note": "minimal fopen path/mode strings for ABI smoke"
+  },
+  "gp": "0x40821584",
+  "regs": {
+    "a0": "0x90000f00",
+    "a1": "0x90000f40",
+    "sp": "0x9000ff00"
+  },
+  "memory": [
+    {"addr": "0x90000f00", "data_hex": "2f746d702f782e62696e00"},
+    {"addr": "0x90000f40", "data_hex": "7200"}
+  ],
+  "known": ["a0", "a1", "sp", "gp"]
+}

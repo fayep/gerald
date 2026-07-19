@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local discovery state
+gerald_registry.json
+*.registry.json
+.gerald_registry.json.*.tmp
+
+# Local firmware blobs / listings (may contain device-specific strings)
+firmware.bin
+firmware.s
+*.bin
+
+# Local notes that must not ship
+*.local.md
+plan.local.md

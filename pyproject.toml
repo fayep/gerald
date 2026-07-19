@@ -1,0 +1,30 @@
+[project]
+name = "gerald"
+version = "0.1.0"
+description = "Map a firmware blob: Unicorn-backed roadmap, ROM ABI, and persistent structure registry."
+readme = "README.md"
+authors = [
+    { name = "Faye Salwin", email = "faye@zippysoft.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "capstone>=5.0.9",
+    "esptool>=5.3.1",
+    "unicorn>=2.1.4",
+]
+
+[project.scripts]
+gerald = "gerald:main"
+
+[build-system]
+requires = ["uv_build>=0.9.1,<0.10.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

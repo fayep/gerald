@@ -1,0 +1,42 @@
+{
+  "provenance": {
+    "source": "synthetic",
+    "note": "host/port/imgurl packed from play_parse (0x42016166) layout + MQTT JSON fields; not a device memory dump"
+  },
+  "gp": "0x40821584",
+  "regs": {
+    "a0": "0x3f800000",
+    "sp": "0x9000fb00"
+  },
+  "memory": [
+    {"addr": "0x3f800000", "size": "0x1000", "fill": 0},
+    {
+      "addr": "0x3f800000",
+      "data_hex": "3139322e3136382e35312e3700"
+    },
+    {
+      "addr": "0x3f800040",
+      "data_hex": "a046"
+    },
+    {
+      "addr": "0x3f80005a",
+      "data_hex": "2f646c2f4141424243434444454546462f73616d706c652d702e62696e00"
+    },
+    {
+      "addr": "0x3f80047d",
+      "data_hex": "696461616262636364646565666600"
+    },
+    {
+      "addr": "0x3f800494",
+      "data_hex": "04000000"
+    }
+  ],
+  "known": ["a0", "sp", "gp"],
+  "stubs": [
+    {"addr": "0x4201c7b8", "return": 0},
+    {"addr": "0x42025d08", "return": 0},
+    {"addr": "0x40813ef0"},
+    {"addr": "0x40814cd8"}
+  ],
+  "_comment": "Play download-task layout from parser 0x42016166 (JSON data.host/port + data.imgs[].imgurl → BSS 0x408271e0, then ctor 0x4201a0ee). dest+0x00=host, +0x40=port u16 (18080), +0x5a=imgurl (0x400 slot is just that C-string), +0x47d=taskid i+mac, +0x494=type 4."
+}
