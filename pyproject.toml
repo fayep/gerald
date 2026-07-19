@@ -3,6 +3,7 @@ name = "gerald"
 version = "0.1.0"
 description = "Map a firmware blob: Unicorn-backed roadmap, ROM ABI, and persistent structure registry."
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Faye Salwin", email = "faye@zippysoft.com" }
 ]

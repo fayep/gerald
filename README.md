@@ -107,3 +107,7 @@ uv run pytest
 
 Early. The core is meant to map any similar RISC-V firmware blob; target
 modules hold the particulars of one image at a time.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
