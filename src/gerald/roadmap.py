@@ -84,6 +84,11 @@ _REG_NAME_TO_UC = {
     "t3": UC_RISCV_REG_T3, "t4": UC_RISCV_REG_T4, "t5": UC_RISCV_REG_T5, "t6": UC_RISCV_REG_T6,
 }
 
+# Writable GPRs snapshotted when deferring a path (sp + working s-regs, etc.).
+_DEFER_SNAP_REGS = tuple(dict.fromkeys(
+    r for r in _REG_NAME_TO_UC.values() if r != UC_RISCV_REG_ZERO
+))
+
 
 class _FuncDone(Exception):
     def __init__(self, reason: str):
@@ -127,31 +132,236 @@ def resolve_call_target(uc, address: int) -> int | None:
     return None
 
 
-def _alias_for_addr(addr: int) -> str | None:
-    """Human name for display: ROM symbol, else target-profile known VA."""
+def _alias_for_addr(addr: int, registry=None) -> str | None:
+    """Human name for display: ROM > target profile > registry logtag alias."""
     rom = rom_symbol_name(addr)
     if rom:
         return rom
     try:
         from gerald.targets.default import known_name_for_va
-        return known_name_for_va(addr)
+        known = known_name_for_va(addr)
+        if known:
+            return known
     except Exception:
+        pass
+    if registry is not None:
+        return registry.get_func_alias(addr)
+    return None
+
+
+def _esp_log_write_vas() -> set[int]:
+    """VAs of esp_log_write (and aliases) from the active target profile."""
+    vas: set[int] = set()
+    try:
+        from gerald.targets.default import KNOWN_FUNCS
+        info = KNOWN_FUNCS.get("esp_log_write")
+        if info and "va" in info:
+            vas.add(int(info["va"]) & 0xFFFFFFFF)
+    except Exception:
+        pass
+    return vas
+
+
+def _looks_like_log_tag(tag: str) -> bool:
+    """ESP-IDF log tags are short identifiers, not format strings / paths."""
+    if not (2 <= len(tag) <= 32):
+        return False
+    if any(c in tag for c in "%\x1b\n\r\t /\\"):
+        return False
+    return all(c.isalnum() or c in "._-" for c in tag)
+
+
+# Call-site string annotations: trusted a0..a3 that point at printable C strings.
+_CALL_ARG_STR_REGS = ("a0", "a1", "a2", "a3")
+_CALL_ARG_STR_MAXLEN = 80
+_CALL_ARG_STR_DISPLAY = 48
+
+
+def _looks_like_annotatable_cstr(raw: bytes) -> bool:
+    """True when `raw` is a short printable C string worth dumping on a call."""
+    if not raw or len(raw) >= _CALL_ARG_STR_MAXLEN:
+        # Empty, or no NUL within maxlen (read_cstr returns a full buffer).
+        return False
+    return all(0x20 <= b < 0x7F for b in raw)
+
+
+def _format_cstr_for_comment(s: str) -> str:
+    """Quote a C string for a roadmap comment; truncate long values."""
+    if len(s) > _CALL_ARG_STR_DISPLAY:
+        s = s[: _CALL_ARG_STR_DISPLAY - 3] + "..."
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def format_call_arg_strings(emu, known_vals: set[str]) -> str:
+    """Annotate trusted call-arg regs that hold printable C-string pointers.
+
+    Returns a bracketed note like ` [a0="/sdcard", a1="r"]`, or "" when
+    nothing qualifies. Only a0..a3 are considered — the usual path/fmt/tag
+    slots — and only when `known_vals` says this function formed the pointer.
+    """
+    parts: list[str] = []
+    for reg_name in _CALL_ARG_STR_REGS:
+        if reg_name not in known_vals:
+            continue
+        uc_reg = _REG_NAME_TO_UC.get(reg_name)
+        if uc_reg is None:
+            continue
+        ptr = emu.uc.reg_read(uc_reg) & 0xFFFFFFFF
+        if ptr == 0:
+            continue
+        try:
+            raw = emu.read_cstr(ptr, maxlen=_CALL_ARG_STR_MAXLEN)
+        except Exception:
+            continue
+        if not raw or not _looks_like_annotatable_cstr(raw):
+            continue
+        try:
+            text = raw.decode("ascii")
+        except UnicodeDecodeError:
+            continue
+        parts.append(f"{reg_name}={_format_cstr_for_comment(text)}")
+    if not parts:
+        return ""
+    return " [" + ", ".join(parts) + "]"
+
+
+def _profile_spawn_code_arg(target_va: int) -> str | None:
+    """spawn_code_arg from the active target profile, if this VA is listed."""
+    try:
+        from gerald.targets.default import KNOWN_FUNCS
+        for info in KNOWN_FUNCS.values():
+            if (info.get("va") & 0xFFFFFFFF) == (target_va & 0xFFFFFFFF):
+                arg = info.get("spawn_code_arg")
+                return str(arg) if arg else None
+    except Exception:
+        pass
+    return None
+
+
+def spawn_code_arg_for(target_va: int, registry) -> str | None:
+    """Register holding the task entry for a spawn API, or None."""
+    if target_va is None:
         return None
+    meta = registry.get_spawn_api(target_va)
+    if meta and meta.get("code_arg"):
+        return str(meta["code_arg"])
+    return _profile_spawn_code_arg(target_va)
+
+
+def sync_known_spawn_apis(registry) -> int:
+    """Persist profile spawn APIs into the registry. Returns how many updated."""
+    try:
+        from gerald.targets.default import KNOWN_FUNCS
+    except Exception:
+        return 0
+    n = 0
+    for name, info in KNOWN_FUNCS.items():
+        arg = info.get("spawn_code_arg")
+        if not arg or "va" not in info:
+            continue
+        va = int(info["va"]) & 0xFFFFFFFF
+        fname = registry.name_func(va, note=f"known: {name}")
+        registry.set_func_alias(fname, name, source="known")
+        registry.set_spawn_api(fname, code_arg=str(arg))
+        n += 1
+    return n
+
+
+def maybe_discover_spawn_code(
+    emu, registry, target_va: int | None, known_vals: set[str],
+    code_ranges: list[tuple[int, int]] | None,
+) -> list[int]:
+    """If this call is a spawn API, return the task-entry VA in code_arg.
+
+    FreeRTOS xTaskCreate(pxTaskCode, ...) is invoked by app code, but the
+    OS later calls pxTaskCode — roadmap never sees that edge unless we
+    explicitly queue the pointer from a0 (or whatever code_arg says).
+    """
+    if target_va is None:
+        return []
+    code_arg = spawn_code_arg_for(target_va, registry)
+    if not code_arg or code_arg not in known_vals:
+        return []
+    uc_reg = _REG_NAME_TO_UC.get(code_arg)
+    if uc_reg is None:
+        return []
+    code = emu.uc.reg_read(uc_reg) & 0xFFFFFFFF
+    if not should_queue_target(code, code_ranges):
+        return []
+    if not looks_like_function_entry(emu.uc, code):
+        return []
+    # Ensure registry carries spawn metadata once we've matched via profile.
+    spawn_name = registry.name_func(target_va)
+    if registry.get_spawn_api(target_va) is None:
+        registry.set_spawn_api(spawn_name, code_arg=code_arg)
+    return [code]
+
+
+def maybe_alias_caller_from_esp_log(
+    emu, registry, caller_va: int, target_va: int | None, known_vals: set[str],
+) -> str | None:
+    """If this call is esp_log_write with a trusted tag pointer, name the caller.
+
+    ESP-IDF: esp_log_write(level, tag, fmt, ...) — tag is a1. Only adopts a
+    tag when the caller has no ROM/profile name yet and a1 is value-known
+    (so we don't alias from a stale zero). First logtag wins per function.
+    Returns the adopted tag, or None.
+    """
+    if target_va is None:
+        return None
+    if (target_va & 0xFFFFFFFF) not in _esp_log_write_vas():
+        return None
+    # Already has ROM / profile / prior logtag — leave it alone.
+    if _alias_for_addr(caller_va, registry) is not None:
+        return None
+    if "a1" not in known_vals:
+        return None
+    tag_ptr = emu.uc.reg_read(UC_RISCV_REG_A1)
+    raw = emu.read_cstr(tag_ptr, maxlen=40)
+    if not raw:
+        return None
+    try:
+        tag = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if not _looks_like_log_tag(tag):
+        return None
+    name = registry.name_func(caller_va)
+    if registry.set_func_alias(name, tag, source="logtag"):
+        return tag
+    return None
 
 
 def func_display_name(registry, addr: int) -> str:
     """Name a call/entry address, folding in a real symbol when known.
 
     Prefer ESP-IDF ROM symbols (`rom_symbols.py`); otherwise target
-    profile names (`KNOWN_FUNCS`, e.g. esp_log_write). Registers a note on the
-    F-entry so the alias survives. ROM prototypes from `rom_abi.py` also
-    set reads/writes from the header/ABI.
+    profile names (`KNOWN_FUNCS`, e.g. esp_log_write); otherwise a
+    log-tag alias learned during a prior/current roadmap walk. Registers
+    a note on the F-entry so the alias survives. ROM prototypes from
+    `rom_abi.py` also set reads/writes from the header/ABI.
     """
-    alias = _alias_for_addr(addr)
+    alias = _alias_for_addr(addr, registry)
     note = ""
     if alias:
-        note = f"ROM: {alias}" if is_rom_addr(addr) else f"known: {alias}"
+        if is_rom_addr(addr):
+            note = f"ROM: {alias}"
+        elif rom_symbol_name(addr) is None and registry.get_func_alias(addr) == alias:
+            # Learned from esp_log_write; note already added by set_func_alias.
+            note = ""
+        else:
+            note = f"known: {alias}"
     name = registry.name_func(addr, note=note)
+    # Persist profile/ROM names as alias_source so logtag won't overwrite later.
+    if alias and note.startswith("ROM:"):
+        registry.set_func_alias(name, alias, source="rom")
+    elif alias and note.startswith("known:"):
+        registry.set_func_alias(name, alias, source="known")
+    # Persist spawn-API metadata from the profile (xTaskCreate, …).
+    profile_spawn = _profile_spawn_code_arg(addr)
+    if profile_spawn and registry.get_spawn_api(addr) is None:
+        registry.set_spawn_api(name, code_arg=profile_spawn)
     io = rom_func_io(addr) if (alias and is_rom_addr(addr)) else None
     if io and io.get("source") in ("rom_header", "hardcoded"):
         registry.set_func_io(
@@ -162,6 +372,8 @@ def func_display_name(registry, addr: int) -> str:
             source=io.get("source"),
             merge=False,  # header/ABI is authoritative over stale guesses
         )
+    # Re-resolve in case logtag was set on this entry earlier in the session.
+    alias = _alias_for_addr(addr, registry)
     return f"{name}({alias})" if alias else name
 
 
@@ -238,6 +450,11 @@ def looks_like_function_entry(uc, addr: int) -> bool:
     always accepted (headers/symbols). App code must open with a common
     prologue shape — frame setup, ra spill, address formation, or an
     early branch — so a jalr into the middle of a callee (F787) is rejected.
+
+    Bare `mv` is accepted only when the source is an argument register
+    (`c.mv a3, a0` leaf shuffles). `c.mv a1, tp` and similar mid-body /
+    desync openers (F889) are rejected — they otherwise become junk
+    F-entries that wander into undecodable / FP-constant pools.
     """
     if is_rom_addr(addr):
         return True
@@ -258,8 +475,11 @@ def looks_like_function_entry(uc, addr: int) -> bool:
         return True
     if bare in ("swsp", "sw") and "ra" in op:
         return True
-    if bare in ("li", "lui", "auipc", "mv", "movi") or mnem == "c.lui":
+    if bare in ("li", "lui", "auipc", "movi") or mnem == "c.lui":
         return True
+    if bare == "mv":
+        parts = [p.strip() for p in op.split(",")]
+        return len(parts) == 2 and parts[1] in _ARG_REG_SET
     if bare in ("beqz", "bnez", "beq", "bne", "bltz", "bgez", "bgtz", "blez"):
         return True
     return False
@@ -329,6 +549,118 @@ _ALU_IMM = {
 }
 # Loads: dest value comes from memory we do not model → always untrusted.
 _MEM_LOADS = {"lw", "lh", "lb", "lhu", "lbu", "lwsp"}
+
+# Prologue / address-rollup helpers (dump presentation; see tests).
+_CALLEE_SAVED = {f"s{i}" for i in range(12)} | {"fp"}
+_ADDR_ROLLUP_COMPLETE = frozenset({
+    "addi", "add", "li", "mv",
+})
+# Skip tiny immediates / obvious non-pointers when rolling up hex.
+_ROLLUP_MIN_ADDR = 0x3C000000
+
+
+def _split_instr(instr: str) -> tuple[str, str]:
+    parts = instr.split(None, 1)
+    if not parts:
+        return "", ""
+    return parts[0], (parts[1] if len(parts) > 1 else "")
+
+
+def is_prologue_insn(mnem: str, op_str: str) -> bool:
+    """True for a typical RV32 frame-setup / arg-shuffle prologue insn."""
+    if not mnem or mnem.startswith("cm.push"):
+        return bool(mnem)
+    bare = mnem[2:] if mnem.startswith("c.") else mnem
+    if bare in ("addi", "addi16sp") and "sp" in op_str:
+        return True
+    if bare in ("swsp", "sw") and "sp" in op_str:
+        # Spill ra / fp / s-regs to the frame.
+        return any(r in op_str for r in ("ra", "fp", *{f"s{i}" for i in range(12)}))
+    if bare == "mv":
+        parts = [p.strip() for p in op_str.split(",")]
+        if len(parts) == 2 and parts[0] in _CALLEE_SAVED and parts[1] in _ARG_REG_SET:
+            return True
+    return False
+
+
+def prologue_prefix_len(insns: list[tuple[str, str]]) -> int:
+    """How many leading (mnem, op_str) pairs are prologue."""
+    n = 0
+    for mnem, op_str in insns:
+        if not is_prologue_insn(mnem, op_str):
+            break
+        n += 1
+    return n
+
+
+def format_prologue_meta(insns: list[tuple[str, str]]) -> str:
+    """Summarize frame adj + saved regs from a prologue insn list."""
+    frame = None
+    saves: list[str] = []
+    for mnem, op_str in insns:
+        bare = mnem[2:] if mnem.startswith("c.") else mnem
+        if bare in ("addi", "addi16sp") and "sp" in op_str:
+            # addi sp, sp, -0x10  /  c.addi16sp sp, -0x40
+            m = re.search(r",\s*(-?0x[0-9a-fA-F]+|-?\d+)\s*$", op_str)
+            if m:
+                frame = m.group(1)
+        if bare in ("swsp", "sw") and "sp" in op_str:
+            for tok in _TOKEN_RE.findall(op_str):
+                if tok in ({"ra", "fp"} | _CALLEE_SAVED) and tok not in saves:
+                    saves.append(tok)
+        if bare == "mv":
+            parts = [p.strip() for p in op_str.split(",")]
+            if len(parts) == 2 and parts[0] in _CALLEE_SAVED and parts[0] not in saves:
+                saves.append(parts[0])
+    bits = []
+    if frame is not None:
+        bits.append(f"frame={frame}")
+    if saves:
+        bits.append("saves=" + ",".join(saves))
+    return " ".join(bits)
+
+
+def materialized_addr_note(emu, known_vals: set[str], mnem: str, op_str: str) -> str:
+    """Roll up a just-completed address materialization into a dump comment.
+
+    Only fires on completing forms (addi/li/mv/add) when the dest is in
+    `known_vals`. Prefers C-string annotation; otherwise a hex pointer in
+    app/ROM-ish ranges. Returns e.g. `; a1="/sdcard"` or `; a0=0x4201c260`.
+    """
+    if not mnem:
+        return ""
+    bare = mnem[2:] if mnem.startswith("c.") else mnem
+    if bare not in _ADDR_ROLLUP_COMPLETE:
+        return ""
+    _reads, writes = _approx_reg_rw(mnem, op_str, _GPR_SET)
+    if len(writes) != 1:
+        return ""
+    dest = next(iter(writes))
+    if dest not in known_vals or dest in ("sp", "ra", "gp", "tp", "zero"):
+        return ""
+    uc_reg = _REG_NAME_TO_UC.get(dest)
+    if uc_reg is None:
+        return ""
+    val = emu.uc.reg_read(uc_reg) & 0xFFFFFFFF
+    if val == 0:
+        return ""
+    try:
+        raw = emu.read_cstr(val, maxlen=_CALL_ARG_STR_MAXLEN)
+    except Exception:
+        raw = None
+    if raw and _looks_like_annotatable_cstr(raw):
+        try:
+            text = raw.decode("ascii")
+        except UnicodeDecodeError:
+            text = None
+        if text is not None:
+            return f"; {dest}={_format_cstr_for_comment(text)}"
+    if val < _ROLLUP_MIN_ADDR:
+        return ""
+    # Code / rodata / DRAM pointers — hex only (do not name new F-entries).
+    if is_rom_addr(val) or val >= 0x3C000000:
+        return f"; {dest}=0x{val:x}"
+    return ""
 
 
 def _approx_reg_rw(mnem: str, op_str: str, reg_set: set[str]) -> tuple[set[str], set[str]]:
@@ -448,7 +780,11 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
     pending_condition: dict = {}  # deferred outcome for a naturally-executed conditional branch
     # Untaken / deferred arms to resume after the current Unicorn path ends
     # (unknown conditions must not let a stale zero pick a single arm).
-    deferred_paths: deque[int] = deque()
+    # Each entry is (addr, gpr_snapshot): a prior arm may already have run
+    # the epilogue (restored sp / callee-saved regs), so mid-function
+    # restarts must put architectural state back to the branch point.
+    deferred_paths: deque[tuple[int, dict[int, int]]] = deque()
+    deferred_queued: set[int] = set()
     # Entry-arg / return-reg interface inferred while walking (app code only;
     # ROM contracts come from headers and must not be overwritten here).
     defined_args: set[str] = set()
@@ -500,8 +836,10 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
         known_vals.difference_update(_ARG_REG_SET)
 
     def queue_deferred(addr: int):
-        if addr not in documented and addr not in deferred_paths:
-            deferred_paths.append(addr)
+        if addr not in documented and addr not in deferred_queued:
+            deferred_queued.add(addr)
+            snap = {r: uc.reg_read(r) for r in _DEFER_SNAP_REGS}
+            deferred_paths.append((addr, snap))
 
     def emit(addr: int, instr: str, comment: str = "") -> int:
         entries.append([addr, instr, comment])
@@ -518,17 +856,41 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
     def render_lines() -> list[str]:
         """Tab-separated: address, instruction, optional ; comment.
 
-        Labels omit @address because the next line is always that VA."""
+        Labels omit @address because the next line is always that VA.
+        Leading frame-setup is wrapped with `; .prologue` / `; .prologue_end`."""
         entries.sort(key=lambda e: e[0])
+        # Prologue markup: address-contiguous prefix starting at func_va.
+        prologue_n = 0
+        prologue_meta = ""
+        if entries and entries[0][0] == func_va:
+            contig: list[tuple[str, str]] = []
+            for i, (addr, instr, _c) in enumerate(entries):
+                if i > 0 and addr - entries[i - 1][0] > 4:
+                    break
+                mnem, op = _split_instr(instr)
+                if not is_prologue_insn(mnem, op):
+                    break
+                contig.append((mnem, op))
+            prologue_n = len(contig)
+            if prologue_n:
+                prologue_meta = format_prologue_meta(contig)
+
         out: list[str] = []
-        for addr, instr, comment in entries:
+        for i, (addr, instr, comment) in enumerate(entries):
             label = registry.data["label"].get(hex(addr))
             if label:
                 out.append(f"{label['name']}:")
+            if prologue_n and i == 0:
+                out.append("; .prologue")
             if comment:
                 out.append(f"0x{addr:x}\t{instr}\t{comment}")
             else:
                 out.append(f"0x{addr:x}\t{instr}")
+            if prologue_n and i + 1 == prologue_n:
+                end = "; .prologue_end"
+                if prologue_meta:
+                    end = f"{end}  {prologue_meta}"
+                out.append(end)
         return out
 
     def disasm_line(address: int) -> str:
@@ -652,23 +1014,56 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
                     pending_returns.append(address + edge.size)
                 uc.reg_write(UC_RISCV_REG_PC, address + edge.size)
 
+            # esp_log_write(level, tag, ...): adopt tag as caller alias when
+            # the caller has no stronger name yet (see maybe_alias_caller_from_esp_log).
+            logtag = maybe_alias_caller_from_esp_log(
+                emu, registry, func_va, target, known_vals,
+            )
+            logtag_note = f" [logtag -> {logtag}]" if logtag else ""
+
+            # xTaskCreate(pxTaskCode, …): queue the task entry from code_arg
+            # (a0) — the OS invokes it, so it never appears as a call edge.
+            spawn_codes = maybe_discover_spawn_code(
+                emu, registry, target, known_vals, code_ranges,
+            )
+            spawn_bits: list[str] = []
+            code_arg = spawn_code_arg_for(target, registry) if target else None
+            for code_va in spawn_codes:
+                discovered.add(code_va)
+                code_name = func_display_name(registry, code_va)
+                spawn_bits.append(
+                    f"{code_arg or 'a0'} -> {code_name}@0x{code_va:x}"
+                )
+            spawn_note = f" [spawn {'; '.join(spawn_bits)}]" if spawn_bits else ""
+
+            # Trusted a0..a3 holding printable C strings (paths, fmts, tags).
+            # Computed before skip_call — note_call_clobber clears arg knownness.
+            arg_str_note = format_call_arg_strings(emu, known_vals)
+            call_notes = f"{logtag_note}{spawn_note}{arg_str_note}"
+
             if not indirect:
                 if target is None:
-                    skip_call("; call target not resolvable", track_return=True)
+                    skip_call(
+                        f"; call target not resolvable{arg_str_note}",
+                        track_return=True,
+                    )
                     return
                 if not looks_like_function_entry(uc, target):
-                    skip_call(f"; call to 0x{target:x} (no prologue; not queued as F)")
+                    skip_call(
+                        f"; call to 0x{target:x} (no prologue; not queued as F)"
+                        f"{call_notes}"
+                    )
                     return
                 name = func_display_name(registry, target)
                 discovered.add(target)
-                skip_call(f"; call to {name}@0x{target:x}")
+                skip_call(f"; call to {name}@0x{target:x}{call_notes}")
                 return
 
             # ROM leaf: name it, never queue, never invent knobs from
             # other regs (format-string pointers often look like c.lui).
             if target is not None and is_rom_addr(target):
                 name = func_display_name(registry, target)
-                skip_call(f"; call to {name}@0x{target:x}")
+                skip_call(f"; call to {name}@0x{target:x}{call_notes}")
                 return
 
             # Indirect: trusted single target, else force knob candidates.
@@ -680,7 +1075,7 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
             ):
                 name = func_display_name(registry, target)
                 discovered.add(target)
-                skip_call(f"; call to {name}@0x{target:x}")
+                skip_call(f"; call to {name}@0x{target:x}{call_notes}")
                 return
 
             knobs = indirect_knob_candidates(uc, known_vals, target, code_ranges)
@@ -694,30 +1089,45 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
                 trust = "untrusted" if not trusted_reg else "no prologue"
                 skip_call(
                     f"; indirect call via {base_reg} "
-                    f"({trust}; {live}knobs: {', '.join(parts)})",
+                    f"({trust}; {live}knobs: {', '.join(parts)}){arg_str_note}",
                     track_return=True,
                 )
             elif target is None:
                 skip_call(
                     f"; indirect call via {base_reg} "
-                    f"(untrusted; target not resolvable; no knobs)",
+                    f"(untrusted; target not resolvable; no knobs){arg_str_note}",
                     track_return=True,
                 )
             else:
                 trust = "untrusted" if not trusted_reg else "no prologue"
                 skip_call(
                     f"; indirect call via {base_reg} "
-                    f"({trust}; live=0x{target:x}; no knobs)",
+                    f"({trust}; live=0x{target:x}; no knobs){arg_str_note}",
                     track_return=True,
                 )
             return
 
-        # Indirect tail (c.jr/jr rs1, rs1 != ra): same as an untrusted jalr
-        # with no return — queue knobs / note the edge, do not follow garbage.
+        # Returns and indirect tails.
         mnem_here, op_here = disasm_parts(address)
-        if mnem_here in ("c.jr", "jr"):
-            base_reg = op_here.strip().split(",")[0] if op_here else ""
-            if base_reg and base_reg != "ra" and base_reg in _REG_NAME_TO_UC:
+        if mnem_here in ("c.jr", "jr", "ret"):
+            base_reg = (
+                "ra" if mnem_here == "ret"
+                else (op_here.strip().split(",")[0] if op_here else "")
+            )
+            # Ordinary function return. End the path — do not follow `ra`.
+            # Deferred mid-function restarts can otherwise restore a stale
+            # stack ra (wrong sp after another arm's epilogue) and runaway
+            # into unrelated code until the instruction cap.
+            if base_reg == "ra":
+                if mnem_here:
+                    note_insn_io(mnem_here, op_here)
+                if address not in documented:
+                    documented.add(address)
+                    emit(address, disasm_line(address))
+                raise _FuncDone("returned via ra")
+            if base_reg and base_reg in _REG_NAME_TO_UC:
+                # Indirect tail (c.jr/jr rs1, rs1 != ra): same as an untrusted
+                # jalr with no return — queue knobs, do not follow garbage.
                 if mnem_here:
                     note_insn_io(mnem_here, op_here)
                 reg = _REG_NAME_TO_UC[base_reg]
@@ -878,11 +1288,19 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
 
         if address in documented:
             raise _FuncDone(f"no new direction left at 0x{address:x} (already documented)")
-        documented.add(address)
         mnem, op_str = disasm_parts(address)
-        if mnem:
-            note_insn_io(mnem, op_str)
-        emit(address, disasm_line(address))
+        line = disasm_line(address)
+        # Capstone giving up mid-walk means PC left real code (constant
+        # pool, wrong thumb, desynced RVC). Stop the path — continuing
+        # invents FP/junk listings and insn-cap runaways (F889).
+        if not mnem or line == "<undecodable>":
+            documented.add(address)
+            emit(address, line or "<undecodable>", "; decode desync -- abandoning path")
+            raise _FuncDone(f"undecodable at 0x{address:x}")
+        documented.add(address)
+        note_insn_io(mnem, op_str)
+        rollup = materialized_addr_note(emu, known_vals, mnem, op_str)
+        emit(address, line, rollup)
 
     hook_handle = uc.hook_add(UC_HOOK_CODE, hook)
 
@@ -893,13 +1311,18 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
     done_reason = None
     path_faults = 0
     try:
-        path_starts = deque([func_va])
+        path_starts: deque[tuple[int, dict[int, int] | None]] = deque([(func_va, None)])
         while path_starts:
-            start = path_starts.popleft()
+            start, reg_snap = path_starts.popleft()
             if start != func_va and start in documented:
                 continue
+            if reg_snap is not None:
+                for r, val in reg_snap.items():
+                    uc.reg_write(r, val)
+            # Path terminator: ignore any ra the snapshot restored.
             uc.reg_write(UC_RISCV_REG_RA, sentinel)
-            known_vals.add("ra")  # sentinel return is trustworthy until overwritten
+            known_vals.add("ra")
+            known_vals.add("sp")
             try:
                 uc.emu_start(start, 0, count=max_insns)
                 done_reason = f"instruction cap ({max_insns}) reached"
@@ -923,9 +1346,10 @@ def _walk_one_function(emu, func_va: int, registry, sentinel: int, max_insns: in
                     f" (path abandoned; continuing other arms)"
                 )
             while deferred_paths:
-                nxt = deferred_paths.popleft()
+                nxt, nxt_snap = deferred_paths.popleft()
+                deferred_queued.discard(nxt)
                 if nxt not in documented:
-                    path_starts.append(nxt)
+                    path_starts.append((nxt, nxt_snap))
         if path_faults and done_reason and "UNICORN ERROR" not in done_reason:
             done_reason = f"{done_reason}; {path_faults} path fault(s) earlier"
         elif path_faults > 1 and done_reason and "UNICORN ERROR" in done_reason:
@@ -995,6 +1419,13 @@ def build(entry_va: int, args=(0, 0, 0, 0, 0, 0, 0, 0), gp: int | None = None,
 
     code_ranges = _segment_ranges(emu)
 
+    # Seed FreeRTOS-style spawn APIs (xTaskCreate, …) into the registry so
+    # call-site discovery can see them even before that VA is walked.
+    with registry.deferred_saves():
+        n_spawn = sync_known_spawn_apis(registry)
+    if n_spawn:
+        print(f"(synced {n_spawn} spawn API(s) from target profile)")
+
     # Entry always runs first; preseeded / discovered targets stay
     # address-sorted in the remainder so coverage spreads across the image.
     worklist: deque[int] = deque([entry_va])
@@ -1047,23 +1478,29 @@ def build(entry_va: int, args=(0, 0, 0, 0, 0, 0, 0, 0), gp: int | None = None,
         known_seed: set[str] | None = None
         if ckpt is not None:
             known_seed = apply_checkpoint(emu, ckpt)
-        lines, discovered, done_reason = _walk_one_function(
-            emu, func_va, registry, sentinel, max_insns_per_func,
-            code_ranges=code_ranges, known_seed=known_seed,
-        )
-        for line in lines:
-            print(line)
-        # App-code reads/writes are filled during the walk; re-resolve the
-        # suffix so the done line shows the post-walk contract.
-        print(f"--- {name} done: {done_reason} ({len(lines)} lines)"
-              f"{_format_io_suffix(registry, name)} ---")
-        results[func_va] = (lines, done_reason)
+        # Coalesce registry fsyncs across the walk *and* discovery naming
+        # (each name_func used to rewrite a multi‑MB JSON file).
+        with registry.deferred_saves():
+            lines, discovered, done_reason = _walk_one_function(
+                emu, func_va, registry, sentinel, max_insns_per_func,
+                code_ranges=code_ranges, known_seed=known_seed,
+            )
+            for line in lines:
+                print(line)
+            # Re-resolve name: a walk may have learned an esp_log_write tag alias
+            # after the header line was printed.
+            name = func_display_name(registry, func_va)
+            # App-code reads/writes are filled during the walk; re-resolve the
+            # suffix so the done line shows the post-walk contract.
+            print(f"--- {name} done: {done_reason} ({len(lines)} lines)"
+                  f"{_format_io_suffix(registry, name)} ---")
+            results[func_va] = (lines, done_reason)
 
-        for target in discovered:
-            # Always name (and attach ROM reads/writes) at discovery time,
-            # even when we deliberately do not walk into the target.
-            func_display_name(registry, target)
-            enqueue(target)
+            for target in discovered:
+                # Always name (and attach ROM reads/writes) at discovery time,
+                # even when we deliberately do not walk into the target.
+                func_display_name(registry, target)
+                enqueue(target)
 
     remaining = len(worklist)
     print(f"\n=== roadmap session done: {len(results)} function(s) processed"

@@ -84,6 +84,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 # Override with GERALD_REGISTRY=/path/to/registry.json
@@ -102,33 +105,86 @@ _TYPE_CODES = {"b", "s", "l", "ll", "string", "m"}
 UNKNOWN = "UNKNOWN"
 
 
+def _resolve_registry_path(path: Path | str) -> Path:
+    """Absolute path so saves stay put if cwd changes mid-run."""
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = p.resolve()
+    return p
+
+
 class StructRegistry:
     def __init__(self, path: Path = REGISTRY_PATH):
-        self.path = path
+        self.path = _resolve_registry_path(path)
         self.data = {
             "counters": {k: 0 for k in _KINDS},
             "bss": {}, "heap": {}, "stack": {}, "func": {}, "label": {},
         }
+        self._defer_depth = 0
+        self._dirty = False
         self._load()
 
-    def _tmp_glob(self):
-        """Stale atomic-write temps: `.{name}.XXXX.tmp` next to the registry."""
-        return list(self.path.parent.glob(f".{self.path.name}.*.tmp"))
+    def _tmp_candidates(self) -> list[Path]:
+        """Possible leftover temps next to the registry (current + legacy)."""
+        path = self.path
+        out = [path.with_name(path.name + ".tmp")]
+        out.extend(path.parent.glob(f".{path.name}.*.tmp"))
+        # Unique while preserving order.
+        seen: set[Path] = set()
+        uniq: list[Path] = []
+        for p in out:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        return uniq
 
-    def cleanup_stale_temps(self) -> list[Path]:
-        """Remove leftover mkstemp files from interrupted saves. Returns paths removed."""
+    def cleanup_stale_temps(self, *, min_age_s: float = 0.0) -> list[Path]:
+        """Remove leftover atomic-write temps from interrupted saves.
+
+        When min_age_s > 0, skip temps newer than that — an in-flight
+        save's temp must not be unlinked by a nested load/cleanup.
+        """
+        now = time.time()
         removed = []
-        for p in self._tmp_glob():
+        for p in self._tmp_candidates():
             try:
+                if not p.exists():
+                    continue
+                if min_age_s > 0 and (now - p.stat().st_mtime) < min_age_s:
+                    continue
                 p.unlink()
                 removed.append(p)
             except OSError:
                 pass
         return removed
 
+    @contextmanager
+    def deferred_saves(self):
+        """Coalesce disk writes; flush once when the outermost block exits.
+
+        Roadmap code hooks call name_label/name_func on nearly every
+        branch — fsync-per-call is slow and widens the window where an
+        external cleaner can delete the live temp between write and
+        os.replace.
+        """
+        self._defer_depth += 1
+        try:
+            yield self
+        finally:
+            self._defer_depth -= 1
+            if self._defer_depth == 0 and self._dirty:
+                self._dirty = False
+                self._write_atomic()
+
+    def flush(self) -> None:
+        """Force a disk write if deferred mutations are pending."""
+        if self._dirty:
+            self._dirty = False
+            self._write_atomic()
+
     def _load(self):
-        # Orphans from SIGKILL / crash between mkstemp and os.replace.
-        self.cleanup_stale_temps()
+        # Orphans from SIGKILL / crash between temp write and os.replace.
+        self.cleanup_stale_temps(min_age_s=0)
         if self.path.exists():
             try:
                 with open(self.path) as f:
@@ -148,29 +204,39 @@ class StructRegistry:
             self.data = loaded
 
     def _save(self):
-        # Atomic replace: a crash/interrupt mid-dump used to truncate
-        # gerald_registry.json into unreadable JSON. Write a temp file
-        # in the same directory, then os.replace() over the destination.
-        # Also sweep any older orphans first so a flaky process doesn't
-        # leave a pile of `.gerald_registry.json.*.tmp` in the repo root.
-        import os
-        import tempfile
+        if self._defer_depth:
+            self._dirty = True
+            return
+        self._write_atomic()
 
+    def _write_atomic(self):
+        # Atomic replace via a fixed sibling temp (`registry.json.tmp`), then
+        # os.replace(). Avoid hidden mkstemp names (`.registry.json.XXXX.tmp`):
+        # those match gitignore cleaners / IDE sweeps and have been observed
+        # to vanish between fsync and replace (FileNotFoundError mid-roadmap).
         path = self.path
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.cleanup_stale_temps()
-        fd, tmp = tempfile.mkstemp(
-            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
-        )
-        tmp_path = Path(tmp)
+        tmp_path = path.with_name(path.name + ".tmp")
+        payload = json.dumps(self.data, indent=2, sort_keys=True)
         try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(self.data, f, indent=2, sort_keys=True)
+            with open(tmp_path, "w") as f:
+                f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, path)
+            os.replace(str(tmp_path), str(path))
+        except FileNotFoundError:
+            # Temp was reaped externally; prefer a complete registry over
+            # killing a long roadmap session. Direct write can tear on
+            # crash, but load() already diagnoses truncated JSON.
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with open(path, "w") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
         except BaseException:
-            # BaseException: also drop the temp on KeyboardInterrupt.
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -344,6 +410,84 @@ class StructRegistry:
             entry["notes"].append(note)
             self._save()
 
+    def set_func_alias(self, name: str, alias: str, *, source: str = "logtag") -> bool:
+        """Attach a display alias to a func entry (e.g. ESP-IDF log tag).
+
+        Does not rename the stable `F{n}` key. Source priority:
+        `rom` > `known` > `logtag`. Stronger sources upgrade weaker ones;
+        the first `logtag` wins over later different tags (shared module
+        tags like IJ_MAIN are fine — many F-entries may share one alias).
+
+        Returns True if the alias is set (or already equal under a source
+        at least as strong).
+        """
+        kind, _key, entry = self._find_entry(name)
+        if entry is None:
+            raise KeyError(f"no registered entry named {name!r}")
+        if kind != "func":
+            raise ValueError(f"{name!r} is kind {kind!r}, not func")
+        alias = str(alias).strip()
+        if not alias:
+            return False
+        priority = {"rom": 3, "known": 2, "logtag": 1}
+        new_pri = priority.get(source, 0)
+        prev = entry.get("alias")
+        prev_src = entry.get("alias_source")
+        prev_pri = priority.get(prev_src or "", 0)
+        if prev and new_pri < prev_pri:
+            return False
+        if prev and new_pri == prev_pri and prev != alias and source == "logtag":
+            return False
+        if prev == alias and prev_src == source:
+            return True
+        entry["alias"] = alias
+        entry["alias_source"] = source
+        note = f"{source}: {alias}"
+        if note not in entry["notes"]:
+            entry["notes"].append(note)
+        self._save()
+        return True
+
+    def get_func_alias(self, entry_va: int) -> str | None:
+        """Display alias for a function VA, if one was recorded."""
+        entry = self.data.get("func", {}).get(hex(entry_va & 0xFFFFFFFF))
+        if not entry:
+            return None
+        alias = entry.get("alias")
+        return str(alias) if alias else None
+
+    def set_spawn_api(self, name: str, code_arg: str = "a0") -> None:
+        """Mark a func as a task/thread spawn API (e.g. FreeRTOS xTaskCreate).
+
+        `code_arg` is the ABI register that holds the entry function pointer
+        (ESP-IDF / FreeRTOS: pxTaskCode in a0). Roadmap uses this to queue
+        OS-invoked task bodies that never appear as direct call targets.
+        """
+        kind, _key, entry = self._find_entry(name)
+        if entry is None:
+            raise KeyError(f"no registered entry named {name!r}")
+        if kind != "func":
+            raise ValueError(f"{name!r} is kind {kind!r}, not func")
+        arg = str(code_arg).strip().lower()
+        if not re.fullmatch(r"a[0-7]", arg):
+            raise ValueError(f"spawn code_arg must be a0..a7, got {code_arg!r}")
+        prev = entry.get("spawn")
+        if isinstance(prev, dict) and prev.get("code_arg") == arg:
+            return
+        entry["spawn"] = {"code_arg": arg}
+        note = f"spawn API: code in {arg}"
+        if note not in entry["notes"]:
+            entry["notes"].append(note)
+        self._save()
+
+    def get_spawn_api(self, entry_va: int) -> dict | None:
+        """Spawn metadata for a function VA, or None if not a spawn API."""
+        entry = self.data.get("func", {}).get(hex(entry_va & 0xFFFFFFFF))
+        if not entry:
+            return None
+        spawn = entry.get("spawn")
+        return dict(spawn) if isinstance(spawn, dict) else None
+
     def set_func_io(self, name: str, reads: list[str] | None = None,
                     writes: list[str] | None = None, *, c: str | None = None,
                     source: str | None = None, merge: bool = True):
@@ -456,7 +600,9 @@ class StructRegistry:
     def dump(self):
         for kind in _KINDS:
             for key, entry in sorted(self.data[kind].items(), key=lambda kv: kv[1]["name"]):
-                print(f"{entry['name']} ({kind} @ {key}):")
+                alias = entry.get("alias")
+                alias_bit = f" aka {alias}" if alias else ""
+                print(f"{entry['name']}{alias_bit} ({kind} @ {key}):")
                 if entry.get("_size"):
                     sizes = ", ".join(hex(s) for s in entry["_size"])
                     classification = self.classify_alloc_site(entry["name"])

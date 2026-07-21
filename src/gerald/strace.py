@@ -84,10 +84,15 @@ def install_known_func_observer(emu: CaveEmulator):
 def strace(entry_va: int, args=(0, 0, 0, 0, 0, 0, 0, 0), gp: int = GP_VALUE,
            max_insns: int = 300_000, firmware: str = "firmware.bin",
            checkpoint: dict | str | None = None,
-           stub_return0: list[int] | None = None):
+           stub_return0: list[int] | None = None,
+           collector=None,
+           echo: bool = True):
     from gerald.checkpoint import (
         apply_checkpoint, format_provenance, install_checkpoint_stubs,
         load_checkpoint,
+    )
+    from gerald.capture_spec import (
+        install_permanent_void_stubs, seed_regs_from_checkpoint_and_registry,
     )
 
     emu = CaveEmulator(firmware)
@@ -101,22 +106,32 @@ def strace(entry_va: int, args=(0, 0, 0, 0, 0, 0, 0, 0), gp: int = GP_VALUE,
         if args == (0, 0, 0, 0, 0, 0, 0, 0) and ckpt.get("regs"):
             args = tuple(ckpt["regs"].get(f"a{i}", 0) for i in range(8))
 
-    install_rom_libc_stubs(emu, echo=True)       # real behavior + typed log
-    install_known_func_observer(emu)             # log only, real body still runs
+    if collector is not None:
+        collector.set_segments_from_emu(emu)
+        seed_regs_from_checkpoint_and_registry(collector, ckpt, entry_va)
 
-    heap = HeapAllocator(emu, echo=True)         # see MALLOC_VAS comment above
+    install_rom_libc_stubs(emu, echo=echo, collector=collector)
+    if echo:
+        install_known_func_observer(emu)             # log only, real body still runs
+
+    heap = HeapAllocator(emu, echo=echo, collector=collector)
     for va in MALLOC_VAS:
         heap.install(va)
 
     # Checkpoint stubs first, then CLI --stub-return0 (CLI can add more).
     if ckpt is not None:
-        install_checkpoint_stubs(emu, ckpt, echo=True)
+        install_checkpoint_stubs(emu, ckpt, echo=echo)
     for va in stub_return0 or []:
         def _ret0(e, _ret=0):
             e.uc.reg_write(UC_RISCV_REG_A0, _ret)
             e.uc.reg_write(UC_RISCV_REG_PC, e.uc.reg_read(UC_RISCV_REG_RA))
         emu.stub(va, _ret0)
-        print(f"[stub] 0x{va:x} -> return 0 (cli)")
+        if echo:
+            print(f"[stub] 0x{va:x} -> return 0 (cli)")
+
+    # Permanent void stubs last so their handlers (with CoverageGap side
+    # effects) win over any overlapping checkpoint void stubs.
+    install_permanent_void_stubs(emu, collector=collector, echo=echo)
 
     for reg, val in zip(_ARG_REGS_A0_A7, args):
         uc.reg_write(reg, val)
@@ -137,7 +152,8 @@ def strace(entry_va: int, args=(0, 0, 0, 0, 0, 0, 0, 0), gp: int = GP_VALUE,
             pass
         if access == UC_MEM_FETCH_UNMAPPED:
             uc.mem_write(page, b"\x82\x80" * (PAGE // 2))  # c.jr ra
-            print(f"  [auto-stub] unknown call target {hex(address)} -- instant no-op return")
+            if echo:
+                print(f"  [auto-stub] unknown call target {hex(address)} -- instant no-op return")
         else:
             uc.mem_write(page, b"\x00" * PAGE)
         return True
@@ -158,24 +174,31 @@ def strace(entry_va: int, args=(0, 0, 0, 0, 0, 0, 0, 0), gp: int = GP_VALUE,
     uc.reg_write(UC_RISCV_REG_RA, SENTINEL)
     emu.stub(SENTINEL, lambda e: (_ for _ in ()).throw(_ReachedSentinel()))
 
-    print(f"--- strace of 0x{entry_va:x} ---")
-    if ckpt is not None:
-        a0 = uc.reg_read(_ARG_REGS_A0_A7[0])
-        print(f"(checkpoint active; a0=0x{a0:x})")
-        print(f"({format_provenance(ckpt)})")
+    if echo:
+        print(f"--- strace of 0x{entry_va:x} ---")
+        if ckpt is not None:
+            a0 = uc.reg_read(_ARG_REGS_A0_A7[0])
+            print(f"(checkpoint active; a0=0x{a0:x})")
+            print(f"({format_provenance(ckpt)})")
     try:
         uc.emu_start(entry_va, 0, count=max_insns)
-        print(f"--- stopped: instruction cap ({max_insns}) reached after {len(trace)} instructions ---")
+        if echo:
+            print(f"--- stopped: instruction cap ({max_insns}) reached after {len(trace)} instructions ---")
     except _ReachedSentinel:
-        print(f"--- returned cleanly after {len(trace)} instructions ---")
+        if echo:
+            print(f"--- returned cleanly after {len(trace)} instructions ---")
     except _ReachedIdle:
-        print(f"--- reached known idle terminus (0x{IDLE_TERMINUS_VA:x}) "
-              f"after {len(trace)} instructions -- nothing further to learn "
-              f"without a real scheduler/timer model ---")
+        if echo:
+            print(f"--- reached known idle terminus (0x{IDLE_TERMINUS_VA:x}) "
+                  f"after {len(trace)} instructions -- nothing further to learn "
+                  f"without a real scheduler/timer model ---")
     except UcError as e:
-        pc = uc.reg_read(UC_RISCV_REG_PC)
-        print(f"--- UNICORN ERROR at pc={hex(pc)}: {e} ---")
-        print("last 15 instructions:", [hex(a) for a in trace[-15:]])
+        if echo:
+            pc = uc.reg_read(UC_RISCV_REG_PC)
+            print(f"--- UNICORN ERROR at pc={hex(pc)}: {e} ---")
+            print("last 15 instructions:", [hex(a) for a in trace[-15:]])
+
+    return collector
 
 
 if __name__ == "__main__":

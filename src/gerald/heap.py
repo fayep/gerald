@@ -117,10 +117,12 @@ def find_ra_save_offset(segs, callsite_va: int, back_window: int = 0x400, fwd_wi
 
 class HeapAllocator:
     def __init__(self, emu: CaveEmulator, base: int = 0x91000000, size: int = 0x400000,
-                 registry=default_registry, echo: bool = True, firmware: str = "firmware.bin"):
+                 registry=default_registry, echo: bool = True, firmware: str = "firmware.bin",
+                 collector=None):
         self.emu = emu
         self.registry = registry
         self.echo = echo
+        self.collector = collector
         self.base = base
         self.next = base
         self.end = base + size
@@ -210,6 +212,12 @@ class HeapAllocator:
                     "this tag as possibly scoped to one per-iteration instance rather "
                     "than a single persistent object until verified where each "
                     "returned pointer actually gets stored.")
+            if self.collector is not None:
+                self.collector.note_gap(
+                    "heap",
+                    "allocator stubbed; device pointer/contents unknown",
+                    context=f"callsite=0x{callsite:x} size=0x{size:x}",
+                )
             if self.echo:
                 via = f" (via helper call at {hex(immediate_callsite)})" if above is not None else ""
                 print(f"[heap_alloc] {name}: {hex(size)} bytes for callsite {hex(callsite)}{via} -> ptr {hex(ptr)}")

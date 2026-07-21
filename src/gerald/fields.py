@@ -30,6 +30,7 @@ from unicorn.riscv_const import (
     UC_RISCV_REG_PC, UC_RISCV_REG_S0,
 )
 
+from gerald.capture_spec import install_permanent_void_stubs
 from gerald.cave import CaveEmulator, PAGE
 from gerald.heap import HeapAllocator
 from gerald.stdlib import install_rom_libc_stubs
@@ -118,13 +119,8 @@ def enumerate_fields(
         emu.stub(va, _ret0)
         print(f"[stub] 0x{va:x} -> return 0 (cli)")
 
-    # FreeRTOS list helpers (same scene as fileload play checkpoint)
-    for va in (0x40813ef0, 0x40814cd8):
-        if va not in {a for a, _ in (ckpt or {}).get("stubs", [])}:
-            def _void(e, _=va):
-                e.uc.reg_write(UC_RISCV_REG_PC, e.uc.reg_read(UC_RISCV_REG_RA))
-            emu.stub(va, _void)
-            print(f"[stub] 0x{va:x} -> void return")
+    # rtos/lock/hw addresses with no faithful Unicorn semantics (PERMANENT_STUBS)
+    install_permanent_void_stubs(emu, echo=True)
 
     # Don't recurse into fileload_dispatch while mapping the constructor.
     if stub_dispatch is not None:

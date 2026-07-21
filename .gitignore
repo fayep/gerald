@@ -11,7 +11,9 @@ wheels/
 
 # Local discovery state
 gerald_registry.json
+gerald_registry.json.tmp
 *.registry.json
+*.registry.json.tmp
 .gerald_registry.json.*.tmp
 
 # Local firmware blobs / listings (may contain device-specific strings)
