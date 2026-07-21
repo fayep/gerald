@@ -187,18 +187,26 @@ def map_mmio_scratch(emu: CaveEmulator, base: int = 0x60000000, size: int = 0x20
         pass  # already mapped, fine
 
 
-def map_bss_and_heap(emu: CaveEmulator, base: int = 0x40825180, size: int = 0x40000):
+def map_bss_and_heap(emu: CaveEmulator, base: int | None = None, size: int | None = None):
     """Zero-fill a chunk of RAM starting right after the last real mapped
-    IRAM segment (0x40820d80 + 0x4400 = 0x40825180) through a generous
-    margin — covers .bss (real globals like the lazy-init pointer fopen's
-    internals read at 0x40828c1c, never part of the flashed image since
-    .bss needs no flash storage, just zeroed at boot by crt0, which never
-    ran here) AND gives a malloc-style allocator some heap space to actually
-    hand out. 256KB default — arbitrary but generous; grow if something
-    still walks off the end of it."""
+    IRAM segment through a generous margin — covers .bss (real globals like
+    the lazy-init pointer fopen's internals read at 0x40828c1c, never part
+    of the flashed image since .bss needs no flash storage, just zeroed at
+    boot by crt0, which never ran here) AND gives a malloc-style allocator
+    some heap space to actually hand out.
+
+    Default base/size come from the active target's BSS_REGION_* (same
+    window CaptureSpec treats as capturable device RAM).
+    """
+    if base is None or size is None:
+        from gerald.targets.default import BSS_REGION_SIZE, BSS_REGION_START
+        if base is None:
+            base = BSS_REGION_START
+        if size is None:
+            size = BSS_REGION_SIZE
     PAGE = 0x1000
     # round UP, not down — base sits just past a real segment that ends
-    # mid-page (0x40825180), and rounding down would re-claim part of that
+    # mid-page, and rounding down would re-claim part of that
     # already-mapped page, failing the whole map call.
     aligned_base = (base + PAGE - 1) & ~(PAGE - 1)
     end = (base + size + PAGE - 1) & ~(PAGE - 1)
@@ -303,7 +311,7 @@ def log_typed_call(e: CaveEmulator, name: str, sig: dict, result=None) -> str:
     return line
 
 
-def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
+def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False, collector=None):
     """Real, behaviorally-correct implementations of the ROM libc
     primitives above — actually reads/writes emulated memory rather than
     faking a return value, so downstream real firmware code gets correct
@@ -311,13 +319,21 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
     fwrite internals far enough to produce a trustworthy trace. Argument
     logging is generic (see log_typed_call/ROM_LIBC_SIGNATURES above) --
     only the actual memory operation is still hand-written per function,
-    since that's real behavior, not something derivable from a signature."""
+    since that's real behavior, not something derivable from a signature.
+
+    Optional `collector` (a CaptureSpec) records firmware-backed touches
+    as MemRanges / emulator-only addresses as CoverageGaps.
+    """
 
     def ret(e: CaveEmulator, a0=None):
         if a0 is not None:
             e.uc.reg_write(UC_RISCV_REG_A0, a0 & 0xFFFFFFFF)
         ra = e.uc.reg_read(UC_RISCV_REG_RA)
         e.uc.reg_write(UC_RISCV_REG_PC, ra)
+
+    def note(addr: int, size: int, *, reason: str, source: str) -> None:
+        if collector is not None and size:
+            collector.note_access(addr, size, reason=reason, source=source)
 
     def logged(name):
         """Decorator: capture args before the real handler runs (registers
@@ -348,6 +364,8 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
         n = e.uc.reg_read(UC_RISCV_REG_A2)
         if n:
             e.uc.mem_write(dst, bytes(e.uc.mem_read(src, n)))
+            note(src, n, reason="memcpy source", source="memcpy")
+            note(dst, n, reason="memcpy dest", source="memcpy")
         ret(e, dst)
 
     @logged("memmove")
@@ -358,6 +376,8 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
         if n:
             data = bytes(e.uc.mem_read(src, n))  # snapshot first, safe for overlap
             e.uc.mem_write(dst, data)
+            note(src, n, reason="memmove source", source="memmove")
+            note(dst, n, reason="memmove dest", source="memmove")
         ret(e, dst)
 
     @logged("memset")
@@ -367,6 +387,7 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
         n = e.uc.reg_read(UC_RISCV_REG_A2)
         if n:
             e.uc.mem_write(ptr, bytes([val]) * n)
+            note(ptr, n, reason="memset dest", source="memset")
         ret(e, ptr)
 
     @logged("bzero")
@@ -375,12 +396,14 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
         n = e.uc.reg_read(UC_RISCV_REG_A1)
         if n:
             e.uc.mem_write(ptr, b"\x00" * n)
+            note(ptr, n, reason="bzero dest", source="bzero")
         ret(e)
 
     @logged("strlen")
     def strlen_h(e: CaveEmulator):
         ptr = e.uc.reg_read(UC_RISCV_REG_A0)
         s = e.read_cstr(ptr, maxlen=4096) or b""
+        note(ptr, len(s) + 1, reason="strlen cstr", source="strlen")
         ret(e, len(s))
 
     @logged("strcpy")
@@ -389,6 +412,8 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
         src = e.uc.reg_read(UC_RISCV_REG_A1)
         s = (e.read_cstr(src) or b"") + b"\x00"
         e.uc.mem_write(dst, s)
+        note(src, len(s), reason="strcpy source", source="strcpy")
+        note(dst, len(s), reason="strcpy dest", source="strcpy")
         ret(e, dst)
 
     @logged("strncpy")
@@ -396,10 +421,13 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
         dst = e.uc.reg_read(UC_RISCV_REG_A0)
         src = e.uc.reg_read(UC_RISCV_REG_A1)
         n = e.uc.reg_read(UC_RISCV_REG_A2)
-        s = (e.read_cstr(src) or b"")[:n]
+        raw = e.read_cstr(src) or b""
+        s = raw[:n]
         s = s + b"\x00" * (n - len(s))
         if n:
             e.uc.mem_write(dst, s)
+            note(src, min(n, len(raw) + 1), reason="strncpy source", source="strncpy")
+            note(dst, n, reason="strncpy dest", source="strncpy")
         ret(e, dst)
 
     @logged("strcmp")
@@ -408,6 +436,8 @@ def install_rom_libc_stubs(emu: CaveEmulator, echo: bool = False):
         b = e.uc.reg_read(UC_RISCV_REG_A1)
         sa = e.read_cstr(a) or b""
         sb = e.read_cstr(b) or b""
+        note(a, len(sa) + 1, reason="strcmp a", source="strcmp")
+        note(b, len(sb) + 1, reason="strcmp b", source="strcmp")
         ret(e, (sa > sb) - (sa < sb))
 
     emu.stub(ROM_LIBC["memcpy"], memcpy_h)
@@ -572,16 +602,9 @@ def verify_fwrite_candidate():
     emu.uc.mem_map(fake_stream, 0x1000)
     emu.uc.mem_write(fake_stream, b"\x00" * 0x100)
 
-    # Lock-acquire call reached at 0x4213d1d2 derefs a NULL lock pointer from
-    # our all-zero fake stream struct — we don't care about real locking for
-    # this test, just want to see past it into the actual copy logic.
-    LOCK_VA = 0x40802b20
-
-    def noop_lock(emu):
-        ra = emu.uc.reg_read(UC_RISCV_REG_RA)
-        emu.uc.reg_write(UC_RISCV_REG_PC, ra)
-
-    emu.stub(LOCK_VA, noop_lock)
+    # Lock / critical-section / HW helpers: see PERMANENT_STUBS.
+    from gerald.capture_spec import install_permanent_void_stubs
+    install_permanent_void_stubs(emu, echo=False)
 
     va = KNOWN_FUNCS["fwrite_candidate"]["va"]
     print(f"calling {hex(va)} with hypothesis: a0=0(reent) a1=ptr a2=size a3=count a4=stream")
@@ -723,43 +746,10 @@ def probe_real_fwrite_chunking():
     mode_va = path_va + 0x100
     emu.uc.mem_write(mode_va, b"w\x00")
 
-    LOCK_VA = 0x40802b20
-    # Chip-specific interrupt-threshold CSR (0x347/839) used for FreeRTOS-
-    # style critical-section enter/exit — not a standard RISC-V CSR, Unicorn's
-    # generic model doesn't implement it (UC_ERR_EXCEPTION on csrrw/csrw).
-    # True no-op here: single-threaded Unicorn run, nothing to preempt us.
-    CRITICAL_ENTER_VA = 0x40814838
-    CRITICAL_EXIT_VA = 0x40814842
-
-    def noop_lock(e: CaveEmulator):
-        ra = e.uc.reg_read(UC_RISCV_REG_RA)
-        e.uc.reg_write(UC_RISCV_REG_PC, ra)
-
-    # Whatever's really encoded at 0x40813784 (Capstone shows a plausible
-    # but likely-wrong "slli" — Unicorn's RV32 core raises a genuine
-    # illegal-instruction trap on it, intno=2/mcause confirmed via a
-    # UC_HOOK_INTR probe, and this Unicorn version (2.1.4) exposes no
-    # fine-grained RISC-V extension control, only a few fixed CPU model
-    # presets, none ESP32-specific — likely Zcmp support genuinely isn't
-    # implemented in this Unicorn's RISC-V core at all). The containing
-    # function (0x40813784-0x40813796) computes a value and writes it to a
-    # hardware register at 0x600b1018 (RTC/clock-control MMIO range) then
-    # returns with no computed value flowing back to the caller — looks
-    # like a clock/RTC side-effect helper unrelated to file I/O logic.
-    # Skipping the whole function is a justified approximation, not a
-    # blind guess: same category as the critical-section CSR stubs below.
-    UNKNOWN_HW_HELPER_VA = 0x40813784
-
-    emu.stub(LOCK_VA, noop_lock)
-    emu.stub(CRITICAL_ENTER_VA, noop_lock)
-    emu.stub(CRITICAL_EXIT_VA, noop_lock)
-    # Stub a few bytes earlier too, in case Unicorn's translator needs to
-    # successfully decode the target PC to build a translation block BEFORE
-    # any hook_code callback can fire for it — an undecodable instruction
-    # might fault before our stub at the exact crash PC ever gets a chance
-    # to redirect execution.
-    emu.stub(UNKNOWN_HW_HELPER_VA - 4, noop_lock)
-    emu.stub(UNKNOWN_HW_HELPER_VA, noop_lock)
+    # Lock / critical-section / HW helpers: see PERMANENT_STUBS in the
+    # active target (and capture_spec.install_permanent_void_stubs).
+    from gerald.capture_spec import install_permanent_void_stubs
+    install_permanent_void_stubs(emu, echo=False)
     install_rom_libc_stubs(emu, echo=True)
     calls = []  # no longer tracking via install_rom_write_probe — that assumed
                 # a write(fd,buf,len) syscall shape at 0x400004bc that turned

@@ -115,6 +115,72 @@ def _cmd_fields(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_capture_spec(ns: argparse.Namespace) -> int:
+    from gerald.capture_spec import CaptureSpec
+
+    entry = int(ns.address, 0)
+    stubs = [int(v, 0) for v in (ns.stub_return0 or [])]
+    spec = CaptureSpec.from_strace_run(
+        entry,
+        checkpoint=ns.checkpoint,
+        firmware=ns.firmware,
+        max_insns=ns.max_insns,
+        stub_return0=stubs or None,
+        gp=int(ns.gp, 0) if ns.gp else None,
+        byte_budget=ns.byte_budget,
+        echo=ns.echo,
+    )
+    text = spec.to_json()
+    if ns.output:
+        with open(ns.output, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.write("\n")
+    else:
+        print(text)
+    return 0
+
+
+def _cmd_registry_audit(ns: argparse.Namespace) -> int:
+    """Classify registry func entries as high / medium / junk; optional prune."""
+    import os
+    from pathlib import Path
+
+    from gerald.registry import StructRegistry
+    from gerald.registry_trust import audit_funcs, format_audit, prune_junk
+
+    path = Path(ns.registry) if ns.registry else Path(
+        os.environ.get("GERALD_REGISTRY", "gerald_registry.json")
+    )
+    if not path.exists():
+        print(f"no registry at {path}", file=sys.stderr)
+        return 1
+    reg = StructRegistry(path)
+    report = audit_funcs(reg, firmware=ns.firmware, chip=ns.chip)
+    print(format_audit(report, show=ns.show))
+    if ns.prune_junk:
+        removed = prune_junk(reg, report)
+        print(f"\npruned {len(removed)} junk func(s) from {path}")
+    return 0
+
+
+def _cmd_capture_parse(ns: argparse.Namespace) -> int:
+    from gerald.capture_parse import parse_capture_report_file
+
+    ckpt = parse_capture_report_file(
+        ns.log, ns.spec, source_checkpoint_path=ns.source_checkpoint,
+        device=ns.device, as_of=ns.as_of,
+    )
+    import json
+    text = json.dumps(ckpt, indent=2)
+    if ns.output:
+        with open(ns.output, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.write("\n")
+    else:
+        print(text)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
         prog="gerald",
@@ -209,6 +275,75 @@ def main(argv: list[str] | None = None) -> None:
         help="do not stub fileload_dispatch (0x42025eaa)",
     )
     f.set_defaults(func=_cmd_fields)
+
+    cs = sub.add_parser(
+        "capture-spec",
+        help="build a CaptureSpec from one checkpoint-driven strace run",
+    )
+    cs.add_argument("address", help="function entry VA")
+    cs.add_argument(
+        "--checkpoint",
+        required=True,
+        help="JSON checkpoint (regs/memory); required for a concrete path",
+    )
+    cs.add_argument("--firmware", default="firmware.bin")
+    cs.add_argument("--gp", default=None, help="override gp (default: checkpoint or target)")
+    cs.add_argument("--max-insns", type=int, default=300_000)
+    cs.add_argument(
+        "--stub-return0",
+        action="append",
+        default=[],
+        help="stub VA as instant a0=0 return (repeatable)",
+    )
+    cs.add_argument(
+        "--byte-budget",
+        type=lambda s: int(s, 0),
+        default=0x1800,
+        help="max bytes of MemRanges to keep after merge/rank (default 0x1800)",
+    )
+    cs.add_argument("--output", "-o", default=None, help="write JSON here (default: stdout)")
+    cs.add_argument(
+        "--echo",
+        action="store_true",
+        help="print strace log while collecting (default: quiet)",
+    )
+    cs.set_defaults(func=_cmd_capture_spec)
+
+    ra = sub.add_parser(
+        "registry-audit",
+        help="trust-signal for registry funcs (high/medium/junk); optional --prune-junk",
+    )
+    ra.add_argument("--registry", default=None, help="path for gerald_registry.json")
+    ra.add_argument("--firmware", default="firmware.bin")
+    ra.add_argument("--chip", default="esp32c5")
+    ra.add_argument(
+        "--show",
+        choices=("all", "junk", "medium", "high"),
+        default="junk",
+        help="which tier to list (default: junk); summary always printed",
+    )
+    ra.add_argument(
+        "--prune-junk",
+        action="store_true",
+        help="delete junk func entries (bad openers) from the registry",
+    )
+    ra.set_defaults(func=_cmd_registry_audit)
+
+    cp = sub.add_parser(
+        "capture-parse",
+        help="parse a build_capture_patch.py UART report into a device_snapshot checkpoint",
+    )
+    cp.add_argument("log", help="path to a serial_log.py capture (or any text with CAP off=.../hex=... lines)")
+    cp.add_argument("spec", help="path to the CaptureSpec JSON that generated the capture cave")
+    cp.add_argument(
+        "--source-checkpoint",
+        default=None,
+        help="original checkpoint used to generate the spec, to carry stubs/stub_return0 forward",
+    )
+    cp.add_argument("--device", default=None)
+    cp.add_argument("--as-of", default=None)
+    cp.add_argument("--output", "-o", default=None, help="write JSON here (default: stdout)")
+    cp.set_defaults(func=_cmd_capture_parse)
 
     ns = p.parse_args(argv)
     try:
