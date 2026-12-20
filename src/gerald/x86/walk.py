@@ -1,0 +1,523 @@
+"""Unicorn-backed code map for x86-64 PE images (gerald's roadmap walker, x86-64 edition).
+
+Same approach as gerald.roadmap: walk one function at a time, never
+descend into calls (their targets are queued as functions of their own),
+queue both arms of every conditional branch so a stale register can't
+hide one, and stop a path when it reaches code this function already
+covered. What differs on x86-64 Windows:
+
+- Seeds come from the PE: .pdata function starts, exports, the entry
+  point, and relocated pointers into code (vtables, function tables).
+- Each queued arm carries a register snapshot taken at its branch, so it
+  resumes with the values that led there rather than whatever the
+  previous path left behind.
+- Switch tables are executed, not pattern-matched: an indirect jmp that
+  follows a bounds check (`cmp idx, N` + ja/jae/jb/jbe) re-runs the
+  in-range arm once per index and reads where each one jumps.
+- `lea reg, [rip+x]` landing in code records an address-taken function
+  (callbacks, string-returning stubs with no .pdata entry).
+
+The product is the set of guest block entries a translator needs ahead of
+time: function starts, branch targets and fallthroughs, return sites
+after calls, and resolved indirect targets, each with the reason it was
+found.
+"""
+from __future__ import annotations
+
+import struct
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+import capstone
+from capstone import x86_const as cx
+from unicorn import (
+    UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_FETCH_UNMAPPED, UC_HOOK_MEM_READ_UNMAPPED,
+    UC_HOOK_MEM_WRITE_UNMAPPED, UC_MODE_64, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError,
+)
+from unicorn import x86_const as ux
+
+from gerald.x86.pe import PE
+
+PAGE = 0x1000
+STACK_BASE, STACK_SIZE = 0x7FF0_0000_0000, 0x10_0000
+TEB = 0x7FF1_0000_0000                     # gs base; TEB+0x30 self, +0x60 PEB
+STUBS = 0x7FF2_0000_0000                   # import stubs and the return sentinel
+SENTINEL = STUBS
+MAX_EPHEMERAL = 512
+MAX_SWITCH = 4096
+
+# capstone register id -> unicorn register id (64-bit parents for writes)
+_GPR64 = {
+    cx.X86_REG_RAX: ux.UC_X86_REG_RAX, cx.X86_REG_RBX: ux.UC_X86_REG_RBX, cx.X86_REG_RCX: ux.UC_X86_REG_RCX,
+    cx.X86_REG_RDX: ux.UC_X86_REG_RDX, cx.X86_REG_RSI: ux.UC_X86_REG_RSI, cx.X86_REG_RDI: ux.UC_X86_REG_RDI,
+    cx.X86_REG_RBP: ux.UC_X86_REG_RBP, cx.X86_REG_RSP: ux.UC_X86_REG_RSP, cx.X86_REG_R8: ux.UC_X86_REG_R8,
+    cx.X86_REG_R9: ux.UC_X86_REG_R9, cx.X86_REG_R10: ux.UC_X86_REG_R10, cx.X86_REG_R11: ux.UC_X86_REG_R11,
+    cx.X86_REG_R12: ux.UC_X86_REG_R12, cx.X86_REG_R13: ux.UC_X86_REG_R13, cx.X86_REG_R14: ux.UC_X86_REG_R14,
+    cx.X86_REG_R15: ux.UC_X86_REG_R15,
+}
+_PARENT = {}
+for _w, _names in {
+    cx.X86_REG_RAX: "eax ax al", cx.X86_REG_RBX: "ebx bx bl", cx.X86_REG_RCX: "ecx cx cl",
+    cx.X86_REG_RDX: "edx dx dl", cx.X86_REG_RSI: "esi si sil", cx.X86_REG_RDI: "edi di dil",
+    cx.X86_REG_RBP: "ebp bp bpl", cx.X86_REG_RSP: "esp sp spl",
+}.items():
+    _PARENT[_w] = _w
+    for _n in _names.split():
+        _PARENT[getattr(cx, f"X86_REG_{_n.upper()}")] = _w
+for _i in range(8, 16):
+    _w = getattr(cx, f"X86_REG_R{_i}")
+    for _sfx in ("", "D", "W", "B"):
+        _PARENT[getattr(cx, f"X86_REG_R{_i}{_sfx}")] = _w
+_VOLATILE = [ux.UC_X86_REG_RAX, ux.UC_X86_REG_RCX, ux.UC_X86_REG_RDX, ux.UC_X86_REG_R8,
+             ux.UC_X86_REG_R9, ux.UC_X86_REG_R10, ux.UC_X86_REG_R11]
+_ARGS = [ux.UC_X86_REG_RCX, ux.UC_X86_REG_RDX, ux.UC_X86_REG_R8, ux.UC_X86_REG_R9]
+
+_JCC = {"ja", "jae", "jb", "jbe", "je", "jne", "jg", "jge", "jl", "jle", "jo", "jno", "jp", "jnp",
+        "js", "jns", "jrcxz", "jecxz", "loop", "loope", "loopne"}
+_STOP = {"ret", "retf", "int3", "ud2", "hlt", "iretq", "syscall", "sysenter", "ud1", "ud0"}
+# in-range arm and index count for an unsigned bounds check `cmp idx, N` followed by...
+_BOUND = {"ja": ("fall", 1), "jae": ("fall", 0), "jbe": ("taken", 1), "jb": ("taken", 0)}
+
+
+class _Stop(Exception):
+    pass
+
+
+@dataclass
+class Insn:
+    size: int
+    mnem: str
+    ops: str
+    kind: str = ""          # call / jmp / jcc / stop / lea / cmp / ""
+    imm: int | None = None  # direct target, or cmp immediate
+    reg: int | None = None  # register operand (indirect target / cmp index), capstone id
+    mem: tuple | None = None  # (base, index, scale, disp) for memory operands
+
+
+@dataclass
+class Result:
+    entries: dict[int, str] = field(default_factory=dict)      # rva -> first reason found
+    functions: set[int] = field(default_factory=set)            # rvas walked as functions
+    unresolved: dict[int, str] = field(default_factory=dict)    # indirect jmp/call sites we couldn't resolve
+    switches: dict[int, int] = field(default_factory=dict)      # jmp site rva -> cases resolved
+    faults: dict[str, int] = field(default_factory=dict)        # path-abandon reasons
+    insns: int = 0
+
+
+class Walker:
+    def __init__(self, pe: PE, max_insns: int = 200_000):
+        self.pe, self.max_insns = pe, max_insns
+        self.base, self.end = pe.base, pe.base + pe.size
+        self.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        self.md.detail = True
+        self.decoded: dict[int, Insn] = {}
+        self.func_starts = set(pe.functions)
+        self.frag_owner = {b: owner for b, (e, owner) in pe.fragments.items()}
+        # sorted [begin, end, owner] ranges so "which function owns this address" is a bisect
+        rng = [(b, e, b) for b, e in pe.functions.items()] + [(b, e, o) for b, (e, o) in pe.fragments.items()]
+        rng.sort()
+        self.rng_begin = [r[0] for r in rng]
+        self.rng = rng
+        self.addr_taken = pe.code_pointers()
+        uc = self.uc = Uc(UC_ARCH_X86, UC_MODE_64)
+        uc.mem_map(self.base, (pe.size + PAGE - 1) & ~(PAGE - 1), UC_PROT_ALL)
+        uc.mem_write(self.base, pe.image)
+        for s in pe.sections:   # code is read/execute only: a stray write mustn't change what we decode
+            if s.executable:
+                lo, hi = s.rva & ~(PAGE - 1), (s.rva + s.size + PAGE - 1) & ~(PAGE - 1)
+                uc.mem_protect(self.base + lo, hi - lo, UC_PROT_READ | UC_PROT_EXEC)
+        self.data_snapshot = [(self.base + s.rva, pe.image[s.rva:s.rva + s.size]) for s in pe.sections
+                              if s.writable]
+        uc.mem_map(STACK_BASE, STACK_SIZE)
+        uc.mem_map(TEB, 0x10000)
+        uc.mem_write(TEB + 0x30, struct.pack("<Q", TEB))
+        uc.mem_write(TEB + 0x60, struct.pack("<Q", TEB + 0x8000))
+        uc.msr_write(0xC0000101, TEB)   # IA32_GS_BASE
+        # imports resolve to stub addresses; a call to one is an external call
+        uc.mem_map(STUBS, 0x100000, UC_PROT_ALL)
+        uc.mem_write(STUBS, b"\xc3" * 0x100000)
+        self.stub_names = {}
+        for i, (slot, name) in enumerate(sorted(pe.imports.items())):
+            stub = STUBS + 16 * (i + 1)
+            self.stub_names[stub] = name
+            uc.mem_write(self.base + slot, struct.pack("<Q", stub))
+        self.ephemeral: list[int] = []
+        uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED, self._on_unmapped)
+        uc.hook_add(UC_HOOK_MEM_FETCH_UNMAPPED, lambda *a: False)
+        uc.hook_add(UC_HOOK_CODE, self._on_code)
+        self.res = Result()
+        self.mode = "walk"      # "walk" or "switch" (re-running a switch case: stop at the jmp)
+
+    # ---------------------------------------------------------------- helpers
+    def _on_unmapped(self, uc, access, address, size, value, data):
+        if len(self.ephemeral) >= MAX_EPHEMERAL or address >= 1 << 47:
+            return False
+        page = address & ~(PAGE - 1)
+        try:
+            uc.mem_map(page, PAGE)
+        except UcError:
+            return False
+        self.ephemeral.append(page)
+        return True
+
+    def _reset_memory(self):
+        for page in self.ephemeral:
+            self.uc.mem_unmap(page, PAGE)
+        self.ephemeral.clear()
+        for va, data in self.data_snapshot:
+            self.uc.mem_write(va, data)
+
+    def owner(self, rva: int) -> int | None:
+        """The function (.pdata primary begin) whose range contains rva."""
+        import bisect
+        i = bisect.bisect_right(self.rng_begin, rva) - 1
+        if i >= 0:
+            b, e, o = self.rng[i]
+            if b <= rva < e:
+                return o
+        return None
+
+    def decode(self, va: int) -> Insn | None:
+        ins = self.decoded.get(va)
+        if ins is not None:
+            return ins
+        try:
+            code = bytes(self.uc.mem_read(va, 16))
+        except UcError:
+            return None
+        i = next(self.md.disasm(code, va, 1), None)
+        if i is None:
+            return None
+        ins = Insn(i.size, i.mnemonic, i.op_str)
+        m = i.mnemonic
+        if m == "call" or m == "jmp" or m in _JCC:
+            ins.kind = "call" if m == "call" else "jmp" if m == "jmp" else "jcc"
+            if i.operands:
+                op = i.operands[0]
+                if op.type == cx.X86_OP_IMM:
+                    ins.imm = op.imm
+                elif op.type == cx.X86_OP_REG:
+                    ins.reg = op.reg
+                elif op.type == cx.X86_OP_MEM:
+                    ins.mem = (op.mem.base, op.mem.index, op.mem.scale, op.mem.disp, op.mem.segment)
+        elif m in _STOP or (m == "int" and i.op_str in ("0x29", "0x2c")):
+            ins.kind = "stop"
+        elif m == "lea" and len(i.operands) == 2 and i.operands[1].mem.base == cx.X86_REG_RIP:
+            ins.kind = "lea"
+            ins.imm = va + i.size + i.operands[1].mem.disp
+        elif m == "cmp" and len(i.operands) == 2 and i.operands[0].type == cx.X86_OP_REG \
+                and i.operands[1].type == cx.X86_OP_IMM and i.operands[0].reg in _PARENT:
+            ins.kind = "cmp"
+            ins.reg, ins.imm = i.operands[0].reg, i.operands[1].imm
+        self.decoded[va] = ins
+        return ins
+
+    def _reg(self, capreg: int) -> int | None:
+        if capreg == cx.X86_REG_RIP:
+            return None
+        p = _PARENT.get(capreg, capreg)
+        u = _GPR64.get(p)
+        return self.uc.reg_read(u) if u is not None else None
+
+    def _target(self, va: int, ins: Insn) -> tuple[int | None, str]:
+        """Live value of an indirect call/jmp operand: (target va, how)."""
+        if ins.reg is not None:
+            return self._reg(ins.reg), "reg"
+        if ins.mem is not None:
+            base, index, scale, disp, seg = ins.mem
+            if seg != 0:
+                return None, "seg"
+            ea = disp
+            if base == cx.X86_REG_RIP:
+                ea += va + ins.size
+            elif base:
+                b = self._reg(base)
+                if b is None:
+                    return None, "base"
+                ea += b
+            if index:
+                x = self._reg(index)
+                if x is None:
+                    return None, "index"
+                ea += x * scale
+            ea &= (1 << 64) - 1
+            try:
+                return struct.unpack("<Q", self.uc.mem_read(ea, 8))[0], "rip-mem" if base == cx.X86_REG_RIP else "mem"
+            except UcError:
+                return None, "unreadable"
+        return None, "?"
+
+    def add_entry(self, va: int, why: str):
+        if self.base <= va < self.end:
+            self.res.entries.setdefault(va - self.base, why)
+
+    def plausible_function(self, va: int) -> bool:
+        """An indirect/address-taken target we're willing to queue as a function."""
+        if not (self.base <= va < self.end):
+            return False
+        rva = va - self.base
+        if not self.pe.is_code(rva):
+            return False
+        return rva in self.func_starts or rva in self.addr_taken or rva in self.pe.exports \
+            or self.owner(rva) is None   # leaf code with no .pdata entry (stubs)
+
+    # ---------------------------------------------------------------- the hook
+    def _on_code(self, uc, va, size, _):
+        if self.mode == "switch":
+            if va == self.sw_jmp:
+                raise _Stop("case")
+            return
+        st = self.st
+        if va >= STUBS:
+            raise _Stop("sentinel" if va == SENTINEL else "external")
+        if va in st.done:
+            raise _Stop("joined")
+        st.done.add(va)
+        self.res.insns += 1
+        ins = self.decode(va)
+        if ins is None:
+            raise _Stop("undecodable")
+        k = ins.kind
+        nxt = va + ins.size
+        if not k:
+            st.last_cmp = None
+            if ins.mnem == "cpuid":
+                self.add_entry(nxt, "after-cpuid")   # FEX ends a block at cpuid
+            return
+        if k == "cmp":
+            st.last_cmp = (ins.reg, ins.imm)
+            return
+        if k == "lea":
+            t = ins.imm
+            if self.base <= t < self.end and self.pe.is_code(t - self.base) and self.plausible_function(t):
+                st.found.append((t, "lea"))
+            st.last_cmp = None
+            return
+        if k == "stop":
+            raise _Stop(ins.mnem)
+        if k == "jcc":
+            t = ins.imm
+            cmp, st.last_cmp = st.last_cmp, None
+            if t is None:
+                raise _Stop("jcc?")
+            if not self.in_function(t, st.func):
+                st.found.append((t, "cond-tail"))
+            else:
+                self.add_entry(t, "branch")
+                st.queue(t, uc)
+            self.add_entry(nxt, "fallthrough")
+            st.queue(nxt, uc)
+            bound = _BOUND.get(ins.mnem)
+            if cmp and bound:
+                arm = t if bound[0] == "taken" else nxt
+                n = (cmp[1] & 0xFFFFFFFF) + bound[1]
+                if 0 < n <= MAX_SWITCH:
+                    st.bounds[arm] = (cmp[0], n, uc.context_save())
+            return
+        st.last_cmp = None
+        if k == "call":
+            if ins.imm is not None:
+                t, how = ins.imm, "call"
+            else:
+                t, how = self._target(va, ins)
+                if t in self.stub_names:
+                    how = "import"
+                elif t is not None and self.plausible_function(t):
+                    how = "icall"
+                else:
+                    self.res.unresolved.setdefault(va - self.base, f"call {ins.ops} ({how}, live={t:#x})" if t is not None else f"call {ins.ops} ({how})")
+                    t = None
+            if t is not None and how != "import":
+                st.found.append((t, how))
+            # skip the callee: execution resumes at the return site with the volatile registers unknown
+            self.add_entry(nxt, "return-site")
+            if self.owner(nxt - self.base) not in (None, st.owner) or nxt - self.base in self.func_starts:
+                raise _Stop("call-at-end")   # noreturn call as the last instruction of the function
+            for r in _VOLATILE:
+                uc.reg_write(r, 0)
+            uc.reg_write(ux.UC_X86_REG_RIP, nxt)
+            return
+        # jmp
+        if ins.imm is not None:
+            t = ins.imm
+            if not self.in_function(t, st.func):
+                st.found.append((t, "tail"))
+                raise _Stop("tail")
+            self.add_entry(t, "branch")
+            if t in st.done:
+                raise _Stop("joined")
+            return
+        t, how = self._target(va, ins)
+        if t in self.stub_names:
+            raise _Stop("tail-import")
+        if t is not None and self.base <= t < self.end and self.in_function(t, st.func) and t != st.func:
+            # an intra-function indirect jump: a switch. Enumerate it if a bounds check led here.
+            st.switch_at = va
+            raise _Stop("switch")
+        if t is not None and how == "rip-mem" and self.plausible_function(t):
+            st.found.append((t, "tail-ptr"))
+            raise _Stop("tail")
+        if st.bounds_for_jmp(va) is not None:
+            st.switch_at = va
+            raise _Stop("switch")
+        if t is not None and self.plausible_function(t):
+            st.found.append((t, "tail-indirect"))
+            raise _Stop("tail")
+        self.res.unresolved.setdefault(va - self.base, f"jmp {ins.ops} ({how}, live={t:#x})" if t is not None else f"jmp {ins.ops} ({how})")
+        raise _Stop("indirect-jmp")
+
+    def in_function(self, va: int, func: int) -> bool:
+        if not (self.base <= va < self.end):
+            return False
+        rva = va - self.base
+        if rva in self.func_starts and va != func:
+            return False
+        o = self.owner(rva)
+        return o == func - self.base or (o is None and self.owner(func - self.base) is None)
+
+    # ---------------------------------------------------------------- switches
+    def _enumerate_switch(self, st, jmp_va: int):
+        found = st.bounds_for_jmp(jmp_va)
+        if found is None:
+            self.res.unresolved.setdefault(jmp_va - self.base, "switch with no bounds check")
+            return
+        arm, (capreg, n, ctx) = found
+        ins = self.decoded[jmp_va]
+        u = _GPR64[_PARENT[capreg]]
+        targets = set()
+        self.mode, self.sw_jmp = "switch", jmp_va
+        try:
+            for i in range(n):
+                self.uc.context_restore(ctx)
+                self.uc.reg_write(u, i)
+                try:
+                    self.uc.emu_start(arm, 0, count=256)
+                    continue          # didn't reach the jmp within the budget
+                except _Stop:
+                    pass
+                except UcError:
+                    continue
+                t, _ = self._target(jmp_va, ins)
+                if t is not None and self.in_function(t, st.func):
+                    targets.add(t)
+        finally:
+            self.mode = "walk"
+        self.res.switches[jmp_va - self.base] = len(targets)
+        for t in targets:
+            self.add_entry(t, "switch-case")
+            st.queue(t, None, ctx)
+
+    # ---------------------------------------------------------------- per function
+    def walk_function(self, func: int) -> list[tuple[int, str]]:
+        """Walk the function at va `func`; returns targets found (to queue as functions)."""
+        st = _FuncState(self, func)
+        self.st = st
+        uc = self.uc
+        uc.reg_write(ux.UC_X86_REG_RSP, STACK_BASE + STACK_SIZE - 0x2000 - 8)
+        uc.mem_write(STACK_BASE + STACK_SIZE - 0x2000 - 8, struct.pack("<Q", SENTINEL))
+        for r in _VOLATILE + [ux.UC_X86_REG_RBX, ux.UC_X86_REG_RSI, ux.UC_X86_REG_RDI, ux.UC_X86_REG_RBP,
+                              ux.UC_X86_REG_R12, ux.UC_X86_REG_R13, ux.UC_X86_REG_R14, ux.UC_X86_REG_R15]:
+            uc.reg_write(r, 0)
+        uc.reg_write(ux.UC_X86_REG_EFLAGS, 0x202)
+        self.add_entry(func, "function")
+        self.res.functions.add(func - self.base)
+        paths = deque([(func, None)])
+        while True:
+            while paths:
+                start, ctx = paths.popleft()
+                if start in st.done:
+                    continue
+                if ctx is not None:
+                    uc.context_restore(ctx)
+                st.switch_at = None
+                skips = 0
+                while True:
+                    try:
+                        uc.emu_start(start, 0, count=self.max_insns)
+                        why = "insn-cap"
+                    except _Stop as e:
+                        why = str(e)
+                    except UcError as e:
+                        why = f"uc:{e}"
+                        # a bad pointer or an instruction Unicorn lacks: step over that one instruction
+                        # (its data result is lost, the control flow after it isn't)
+                        pc = uc.reg_read(ux.UC_X86_REG_RIP)
+                        ins = self.decode(pc)
+                        if ins is not None and not ins.kind and skips < 4096 and self.base <= pc < self.end:
+                            skips += 1
+                            self.res.faults["skipped " + (ins.mnem if "INSN" in why else "mem")] = \
+                                self.res.faults.get("skipped " + (ins.mnem if "INSN" in why else "mem"), 0) + 1
+                            st.done.discard(pc)      # the hook marked it before Unicorn failed
+                            st.done.add(pc)
+                            start = pc + ins.size
+                            if start in st.done:
+                                why = "joined"
+                            else:
+                                continue
+                    break
+                if why.startswith("uc:") or why in ("undecodable", "insn-cap"):
+                    self.res.faults[why] = self.res.faults.get(why, 0) + 1
+                if st.switch_at is not None:
+                    self._enumerate_switch(st, st.switch_at)
+                paths.extend(st.pending)
+                st.pending.clear()
+            if not st.pending:
+                break
+        if len(self.ephemeral) > MAX_EPHEMERAL // 2:
+            self._reset_memory()
+        return st.found
+
+
+class _FuncState:
+    def __init__(self, w: Walker, func: int):
+        self.w, self.func = w, func
+        self.owner = w.owner(func - w.base)
+        self.done: set[int] = set()
+        self.pending: list[tuple[int, object]] = []
+        self.queued: set[int] = set()
+        self.found: list[tuple[int, str]] = []
+        self.bounds: dict[int, tuple] = {}     # in-range arm va -> (index reg, count, context)
+        self.last_cmp = None
+        self.switch_at = None
+
+    def queue(self, va: int, uc, ctx=None):
+        if va in self.done or va in self.queued:
+            return
+        self.queued.add(va)
+        self.pending.append((va, ctx if ctx is not None else uc.context_save()))
+
+    def bounds_for_jmp(self, jmp_va: int):
+        """The bounds check that guards this jmp: the nearest in-range arm before it."""
+        best = None
+        for arm, b in self.bounds.items():
+            if arm <= jmp_va and jmp_va - arm < 0x80 and (best is None or arm > best[0]):
+                best = (arm, b)
+        return best
+
+
+def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = None,
+          max_insns: int = 200_000, log=sys.stderr) -> Result:
+    """Walk from `seeds` (VAs; default: every .pdata function, export, entry and address-taken
+    pointer) until no new function turns up. Returns the block-entry map."""
+    w = Walker(pe, max_insns)
+    if seeds is None:
+        seeds = sorted({pe.base + r for r in pe.functions} | {pe.base + r for r in pe.exports}
+                       | {pe.base + pe.entry} | {pe.base + r for r in pe.code_pointers()})
+    queued = set(seeds)
+    work = deque(sorted(seeds))
+    t0 = time.time()
+    n = 0
+    while work and (max_functions is None or n < max_functions):
+        f = work.popleft()
+        n += 1
+        for t, how in w.walk_function(f):
+            if t not in queued and w.base <= t < w.end and pe.is_code(t - w.base):
+                queued.add(t)
+                work.append(t)
+                w.add_entry(t, how)
+        if log and n % 5000 == 0:
+            print(f"[gerald-x86] {n} functions, {len(w.res.entries)} entries, {len(work)} queued, "
+                  f"{w.res.insns} insns, {time.time() - t0:.0f}s", file=log, flush=True)
+    return w.res
