@@ -98,12 +98,30 @@ class Insn:
 
 @dataclass
 class Result:
-    entries: dict[int, str] = field(default_factory=dict)      # rva -> first reason found
+    entries: dict[int, str] = field(default_factory=dict)      # rva -> primary reason (KIND_PRIORITY)
+    kinds: dict[int, set[str]] = field(default_factory=dict)    # rva -> every reason it was reached for
+    # return site rva -> (call site rva, how the call resolved: call/icall/import/unresolved, callee rva or None,
+    #                     noreturn: the call ended the function's walk, so nothing may ever come back here)
+    returns: dict[int, tuple[int, str, int | None, bool]] = field(default_factory=dict)
     functions: set[int] = field(default_factory=set)            # rvas walked as functions
     unresolved: dict[int, str] = field(default_factory=dict)    # indirect jmp/call sites we couldn't resolve
     switches: dict[int, int] = field(default_factory=dict)      # jmp site rva -> cases resolved
     faults: dict[str, int] = field(default_factory=dict)        # path-abandon reasons
     insns: int = 0
+
+
+# An address can be several kinds of entry at once (a return site that is also a branch target). Which one is
+# reported as primary matters to consumers: the kinds a dispatcher can land on (calls, returns, switch cases,
+# address-taken code) outrank plain intra-function control flow, which only ever arrives by a direct branch.
+KIND_PRIORITY = ["function", "export", "icall", "call", "tail-indirect", "tail", "cond-tail", "switch-case", "lea",
+                 "after-cpuid", "return-site", "branch", "fallthrough"]
+_RANK = {k: i for i, k in enumerate(KIND_PRIORITY)}
+LOOKUP_KINDS = frozenset(KIND_PRIORITY[:_RANK["return-site"] + 1])
+
+
+def kind_rank(kind: str) -> int:
+    """Lower is more significant; unknown kinds sit just above plain branches."""
+    return _RANK.get(kind, _RANK["branch"] - 0.5)
 
 
 class Walker:
@@ -120,6 +138,10 @@ class Walker:
         rng.sort()
         self.rng_begin = [r[0] for r in rng]
         self.rng = rng
+        self.owned: dict[int, list[tuple[int, int]]] = {}   # primary begin -> its .pdata ranges (with fragments)
+        for b, e, o in rng:
+            self.owned.setdefault(o, []).append((b, e))
+        self.sweep_gaps = True
         self.addr_taken = pe.code_pointers()
         uc = self.uc = Uc(UC_ARCH_X86, UC_MODE_64)
         uc.mem_map(self.base, (pe.size + PAGE - 1) & ~(PAGE - 1), UC_PROT_ALL)
@@ -251,7 +273,11 @@ class Walker:
 
     def add_entry(self, va: int, why: str):
         if self.base <= va < self.end:
-            self.res.entries.setdefault(va - self.base, why)
+            rva = va - self.base
+            self.res.kinds.setdefault(rva, set()).add(why)
+            cur = self.res.entries.get(rva)
+            if cur is None or kind_rank(why) < kind_rank(cur):
+                self.res.entries[rva] = why
 
     def plausible_function(self, va: int) -> bool:
         """An indirect/address-taken target we're willing to queue as a function."""
@@ -333,7 +359,12 @@ class Walker:
                 st.found.append((t, how))
             # skip the callee: execution resumes at the return site with the volatile registers unknown
             self.add_entry(nxt, "return-site")
-            if self.owner(nxt - self.base) not in (None, st.owner) or nxt - self.base in self.func_starts:
+            noreturn = self.owner(nxt - self.base) not in (None, st.owner) or nxt - self.base in self.func_starts
+            if self.base <= nxt < self.end:
+                self.res.returns[nxt - self.base] = (va - self.base, how if t is not None or how == "import" else "unresolved",
+                                                     t - self.base if t is not None and self.base <= t < self.end else None,
+                                                     noreturn)
+            if noreturn:
                 raise _Stop("call-at-end")   # noreturn call as the last instruction of the function
             for r in _VOLATILE:
                 uc.reg_write(r, 0)
@@ -465,9 +496,47 @@ class Walker:
                 st.pending.clear()
             if not st.pending:
                 break
+        if self.sweep_gaps:
+            self._sweep_gaps(st)
         if len(self.ephemeral) > MAX_EPHEMERAL // 2:
             self._reset_memory()
         return st.found
+
+    def _sweep_gaps(self, st: "_FuncState"):
+        """Return sites in the parts of the function the emulated walk never reached (it stops a path at an
+        instruction cap, an unmapped fetch, ...). Decode each unwalked gap linearly from the end of the walked
+        instruction before it, which is an instruction boundary, and record the address after every call as a
+        return site, annotated 'sweep'. Bytes that are really data (a switch table) can add a spurious entry,
+        never lose one."""
+        owner = st.owner
+        if owner is None:
+            return
+        for b, e in self.owned.get(owner, ()):
+            lo, hi = self.base + b, self.base + e
+            walked = sorted(v for v in st.done if lo <= v < hi)
+            ends = {}
+            for v in walked:
+                ins = self.decoded.get(v)
+                if ins is not None:
+                    ends[v] = v + ins.size
+            starts = [lo] + [ends[v] for v in walked if v in ends]
+            covered = set(walked)
+            for g in starts:
+                va = g
+                while lo <= va < hi and va not in covered:
+                    ins = self.decode(va)
+                    if ins is None:
+                        break
+                    nxt = va + ins.size
+                    if ins.kind == "call" and lo < nxt <= hi:
+                        rva = nxt - self.base
+                        if rva not in self.res.returns:
+                            self.add_entry(nxt, "return-site")
+                            callee = ins.imm - self.base if ins.imm is not None and self.base <= ins.imm < self.end else None
+                            self.res.returns[rva] = (va - self.base, "sweep", callee, False)
+                            self.res.faults["sweep return-site"] = self.res.faults.get("sweep return-site", 0) + 1
+                    covered.add(va)
+                    va = nxt
 
 
 class _FuncState:
