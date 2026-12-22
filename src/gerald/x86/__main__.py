@@ -9,6 +9,8 @@ Walks an x86-64 PE and writes:
                   unresolved, or sweep: found by linear decode of code the emulated walk never reached;
                   callee "-" when not in this image)
   <out>.unresolved  indirect call/jmp sites whose target the walk couldn't determine
+  <out>.functions "begin end chunks [b-e ...]" per .pdata function: end is the contiguous extent (primary entry
+                  plus the chained fragments right after it); the list shows every range when there is more than one
   <out>.summary   counts
 """
 import argparse, collections, json, sys, time
@@ -38,6 +40,12 @@ with open(a.out + ".returns", "w") as f:
 with open(a.out + ".unresolved", "w") as f:
     for rva in sorted(r.unresolved):
         f.write(f"{rva:#x} {r.unresolved[rva]}\n")
+with open(a.out + ".functions", "w") as f:
+    for b in sorted(p.functions):
+        _, end = p.extent(b)
+        ch = p.chunks.get(b, [(b, p.functions[b])])
+        f.write(f"{b:#x} {end:#x} {len(ch)}" + ("" if len(ch) == 1 else " " + " ".join(f"{x:#x}-{y:#x}" for x, y in ch)) + "\n")
+split = sum(1 for b in p.functions if p.extent(b)[1] != p.functions[b])
 summary = {
     "image": a.image, "seconds": round(time.time() - t0), "functions": len(r.functions),
     "entries": len(r.entries), "insns": r.insns,
@@ -47,6 +55,8 @@ summary = {
     "returns": len(r.returns), "noreturn_calls": sum(1 for v in r.returns.values() if v[3]),
     "switches": len(r.switches), "switch_cases": sum(r.switches.values()),
     "unresolved": len(r.unresolved),
+    "split_functions": split, "fragments": len(p.fragments),
+    "cold_fragments": sum(1 for b, (e, o) in p.fragments.items() if not (p.extent(o)[0] <= b < p.extent(o)[1])),
     "faults": dict(sorted(r.faults.items(), key=lambda x: -x[1])[:20]),
 }
 json.dump(summary, open(a.out + ".summary", "w"), indent=1)

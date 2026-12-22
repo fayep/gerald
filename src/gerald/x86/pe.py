@@ -4,10 +4,16 @@ Maps a PE file the way the Windows loader lays it out in memory (at its
 preferred base, so no relocation is applied) and exposes the tables a
 code walker seeds from:
 
-- `functions`: .pdata RUNTIME_FUNCTION ranges. On x64 every non-leaf
-  function (and most leaf ones MSVC emits) has one, so this is a near
-  complete list of function starts and their extents. Chained unwind
-  entries (MSVC's split hot/cold code) map back to the primary function.
+- `functions`: .pdata RUNTIME_FUNCTION ranges of primary entries. On x64
+  every non-leaf function (and most leaf ones MSVC emits) has one, so this
+  is a near complete list of function starts. Its end is only the end of
+  the primary entry: MSVC splits many functions into a primary entry (often
+  just the prologue) plus chained unwind entries for the body and any cold
+  code, kept in `fragments`.
+- `chunks`, `extent()`, `function_of()`: the whole function. `chunks[f]` is
+  every range of function f (primary and fragments, sorted); `extent(f)` is
+  the contiguous span from f through the fragments that directly follow it;
+  `function_of(rva)` names the function an address belongs to.
 - `exports`, `entry`: named / documented entry points.
 - `imports`: IAT slot RVA -> "dll!name", so a `call [rip+slot]` can be
   named and treated as an external call.
@@ -52,6 +58,8 @@ class PE:
     image: bytes                                 # the mapped image, size bytes
     functions: dict[int, int] = field(default_factory=dict)       # begin RVA -> end RVA (primary entries)
     fragments: dict[int, tuple[int, int]] = field(default_factory=dict)  # chained begin -> (end, primary begin)
+    chunks: dict[int, list[tuple[int, int]]] = field(default_factory=dict)  # primary begin -> all its ranges, sorted
+    ranges: list[tuple[int, int, int]] = field(default_factory=list)       # every .pdata range (begin, end, primary), sorted
     exports: dict[int, str] = field(default_factory=dict)         # RVA -> name
     imports: dict[int, str] = field(default_factory=dict)         # IAT slot RVA -> "dll!name"
     relocs: list[int] = field(default_factory=list)               # RVAs of DIR64 pointers
@@ -73,6 +81,38 @@ class PE:
 
     def u64(self, rva: int) -> int:
         return struct.unpack_from("<Q", self.image, rva)[0]
+
+    def index_functions(self) -> None:
+        """Build `chunks` and `ranges` from `functions` and `fragments` (load() does this; call it again after
+        changing either)."""
+        rng = [(b, e, b) for b, e in self.functions.items()] + [(b, e, o) for b, (e, o) in self.fragments.items()]
+        rng.sort()
+        self.ranges = rng
+        self._rng_begin = [r[0] for r in rng]
+        self.chunks = {}
+        for b, e, o in rng:
+            self.chunks.setdefault(o, []).append((b, e))
+
+    def function_of(self, rva: int) -> int | None:
+        """The primary begin RVA of the function whose .pdata ranges contain rva, or None."""
+        import bisect
+        if not hasattr(self, '_rng_begin'):
+            self.index_functions()
+        i = bisect.bisect_right(self._rng_begin, rva) - 1
+        if i >= 0 and self.ranges[i][0] <= rva < self.ranges[i][1]:
+            return self.ranges[i][2]
+        return None
+
+    def extent(self, f: int) -> tuple[int, int]:
+        """(begin, end) of function f as one contiguous span: its primary entry plus the fragments of f that
+        follow it without a gap. Fragments elsewhere (cold code) are in chunks[f] but not in the extent."""
+        if not self.chunks:
+            self.index_functions()
+        end = self.functions[f]
+        for b, e in self.chunks.get(f, ()):
+            if b == end:
+                end = e
+        return f, end
 
     def code_pointers(self) -> set[int]:
         """RVAs of code that some relocated pointer refers to (address-taken)."""
@@ -140,6 +180,7 @@ def load(path: str) -> PE:
             parent = chain_parent[parent]
             seen += 1
         p.fragments[b] = (e, parent)
+    p.index_functions()
 
     # exports
     rva, sz = ddir(0)

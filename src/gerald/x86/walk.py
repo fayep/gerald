@@ -133,14 +133,12 @@ class Walker:
         self.decoded: dict[int, Insn] = {}
         self.func_starts = set(pe.functions)
         self.frag_owner = {b: owner for b, (e, owner) in pe.fragments.items()}
-        # sorted [begin, end, owner] ranges so "which function owns this address" is a bisect
-        rng = [(b, e, b) for b, e in pe.functions.items()] + [(b, e, o) for b, (e, o) in pe.fragments.items()]
-        rng.sort()
-        self.rng_begin = [r[0] for r in rng]
-        self.rng = rng
-        self.owned: dict[int, list[tuple[int, int]]] = {}   # primary begin -> its .pdata ranges (with fragments)
-        for b, e, o in rng:
-            self.owned.setdefault(o, []).append((b, e))
+        # sorted [begin, end, owner] ranges so "which function owns this address" is a bisect (from the PE)
+        if not pe.ranges:
+            pe.index_functions()
+        self.rng = pe.ranges
+        self.rng_begin = [r[0] for r in self.rng]
+        self.owned: dict[int, list[tuple[int, int]]] = pe.chunks   # primary begin -> its .pdata ranges (with fragments)
         self.sweep_gaps = True
         self.addr_taken = pe.code_pointers()
         uc = self.uc = Uc(UC_ARCH_X86, UC_MODE_64)
