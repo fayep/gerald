@@ -104,6 +104,9 @@ class Result:
     #                     noreturn: the call ended the function's walk, so nothing may ever come back here)
     returns: dict[int, tuple[int, str, int | None, bool]] = field(default_factory=dict)
     functions: set[int] = field(default_factory=set)            # rvas walked as functions
+    # entry rva -> rva of the function whose walk first reached it (reachability, not .pdata: also covers leaf
+    # code with no unwind info, and entries a function reaches outside its own extent)
+    owners: dict[int, int] = field(default_factory=dict)
     unresolved: dict[int, str] = field(default_factory=dict)    # indirect jmp/call sites we couldn't resolve
     switches: dict[int, int] = field(default_factory=dict)      # jmp site rva -> cases resolved
     faults: dict[str, int] = field(default_factory=dict)        # path-abandon reasons
@@ -273,6 +276,10 @@ class Walker:
         if self.base <= va < self.end:
             rva = va - self.base
             self.res.kinds.setdefault(rva, set()).add(why)
+            if why == "function":
+                self.res.owners[rva] = rva     # a function owns itself, even if a caller's walk saw it first
+            elif getattr(self, "st", None) is not None:
+                self.res.owners.setdefault(rva, self.st.func - self.base)
             cur = self.res.entries.get(rva)
             if cur is None or kind_rank(why) < kind_rank(cur):
                 self.res.entries[rva] = why
@@ -565,7 +572,7 @@ class _FuncState:
 
 
 def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = None,
-          max_insns: int = 200_000, log=sys.stderr) -> Result:
+          max_insns: int = 200_000, log=sys.stderr, extra_seeds: list[int] | None = None) -> Result:
     """Walk from `seeds` (VAs; default: every .pdata function, export, entry and address-taken
     pointer) until no new function turns up. Returns the block-entry map."""
     w = Walker(pe, max_insns)
@@ -574,12 +581,25 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
                        | {pe.base + pe.entry} | {pe.base + r for r in pe.code_pointers()})
     queued = set(seeds)
     work = deque(sorted(seeds))
+    # extra_seeds (VAs, e.g. entries a runtime was seen to enter): after the walk from the defaults, each one the
+    # walk never reached is walked as a function of its own, so what it reaches gets an owner too
+    later = deque(sorted(set(extra_seeds or [])))
     t0 = time.time()
     n = 0
-    while work and (max_functions is None or n < max_functions):
+    while True:
+        if not work:
+            while later and (later[0] in queued or later[0] - w.base in w.res.entries):
+                later.popleft()
+            if not later:
+                break
+            t = later.popleft(); queued.add(t); work.append(t)
+        if max_functions is not None and n >= max_functions:
+            break
         f = work.popleft()
         n += 1
-        for t, how in w.walk_function(f):
+        found = w.walk_function(f)
+        w.st = None    # targets queued as functions are their own owners, not f's
+        for t, how in found:
             if t not in queued and w.base <= t < w.end and pe.is_code(t - w.base):
                 queued.add(t)
                 work.append(t)

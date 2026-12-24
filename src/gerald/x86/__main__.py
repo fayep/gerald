@@ -11,6 +11,8 @@ Walks an x86-64 PE and writes:
   <out>.unresolved  indirect call/jmp sites whose target the walk couldn't determine
   <out>.functions "begin end chunks [b-e ...]" per .pdata function: end is the contiguous extent (primary entry
                   plus the chained fragments right after it); the list shows every range when there is more than one
+  <out>.owners    "rva owner" per entry: the function whose walk first reached it (reachability grouping, covering
+                  leaf code without .pdata too)
   <out>.summary   counts
 """
 import argparse, collections, json, sys, time
@@ -21,10 +23,13 @@ ap.add_argument("image")
 ap.add_argument("out")
 ap.add_argument("--max-functions", type=int)
 ap.add_argument("--max-insns", type=int, default=200_000)
+ap.add_argument("--seeds", help="file of extra entry rvas (hex, first field per line): any the walk never reaches is "
+                "walked as a function, e.g. entries a runtime was seen to use")
 a = ap.parse_args()
 t0 = time.time()
 p = pe_mod.load(a.image)
-r = walk.build(p, max_functions=a.max_functions, max_insns=a.max_insns)
+extra = [p.base + int(l.split()[0], 16) for l in open(a.seeds) if l.strip()] if a.seeds else None
+r = walk.build(p, max_functions=a.max_functions, max_insns=a.max_insns, extra_seeds=extra)
 with open(a.out + ".entries", "w") as f:
     for rva in sorted(r.entries):
         f.write(f"{rva:#x} {r.entries[rva]}\n")
@@ -40,6 +45,9 @@ with open(a.out + ".returns", "w") as f:
 with open(a.out + ".unresolved", "w") as f:
     for rva in sorted(r.unresolved):
         f.write(f"{rva:#x} {r.unresolved[rva]}\n")
+with open(a.out + ".owners", "w") as f:
+    for rva in sorted(r.owners):
+        f.write(f"{rva:#x} {r.owners[rva]:#x}\n")
 with open(a.out + ".functions", "w") as f:
     for b in sorted(p.functions):
         _, end = p.extent(b)

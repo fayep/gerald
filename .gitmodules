@@ -1,4 +1,4 @@
 [submodule "third_party/FEX"]
 	path = third_party/FEX
 	url = https://github.com/fayep/FEX.git
-	branch = macos-jit
+	branch = faye/t7g
