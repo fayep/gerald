@@ -34,7 +34,7 @@ import capstone
 from capstone import x86_const as cx
 from unicorn import (
     UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_FETCH_UNMAPPED, UC_HOOK_MEM_READ_UNMAPPED,
-    UC_HOOK_MEM_WRITE_UNMAPPED, UC_MODE_64, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError,
+    UC_ERR_EXCEPTION, UC_HOOK_MEM_WRITE_UNMAPPED, UC_MODE_64, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, Uc, UcError,
 )
 from unicorn import x86_const as ux
 
@@ -314,6 +314,16 @@ class Walker:
         nxt = va + ins.size
         if not k:
             st.last_cmp = None
+            if ins.mnem == "and":
+                # `and idx, 2^k - 1` bounds a switch as a cmp + ja does (MSVC, for a table indexed by a bit field)
+                regname, _, imm = ins.ops.partition(", ")
+                reg = getattr(cx, "X86_REG_" + regname.strip().upper(), None)
+                try:
+                    m = int(imm, 0)
+                except ValueError:
+                    m = None
+                if reg in _PARENT and m is not None and 0 < m < MAX_SWITCH and m & (m + 1) == 0:
+                    st.bounds[nxt] = (reg, m + 1, uc.context_save())
             if ins.mnem == "cpuid":
                 self.add_entry(nxt, "after-cpuid")   # FEX ends a block at cpuid
             return
@@ -422,7 +432,10 @@ class Walker:
         arm, (capreg, n, ctx) = found
         ins = self.decoded[jmp_va]
         u = _GPR64[_PARENT[capreg]]
-        targets = set()
+        # each case resumes with the registers it had at the jmp, not those at the bounds check: what runs between
+        # the two (MSVC's `lea r11, [image base]` for the table) must reach the case code, or a second switch there,
+        # through the same register, enumerates against a stale base and finds nothing
+        targets: dict[int, object] = {}
         self.mode, self.sw_jmp = "switch", jmp_va
         try:
             for i in range(n):
@@ -436,14 +449,17 @@ class Walker:
                 except UcError:
                     continue
                 t, _ = self._target(jmp_va, ins)
-                if t is not None and self.in_function(t, st.func):
-                    targets.add(t)
+                if t is not None and self.in_function(t, st.func) and t not in targets:
+                    targets[t] = self.uc.context_save()
         finally:
             self.mode = "walk"
         self.res.switches[jmp_va - self.base] = len(targets)
-        for t in targets:
+        if not targets:
+            # every index led out of the function, or nowhere: a table we read wrongly, not an empty switch
+            self.res.unresolved.setdefault(jmp_va - self.base, f"switch: no case of {n} resolved")
+        for t, case_ctx in targets.items():
             self.add_entry(t, "switch-case")
-            st.queue(t, None, ctx)
+            st.queue(t, None, case_ctx)
 
     # ---------------------------------------------------------------- per function
     def walk_function(self, func: int) -> list[tuple[int, str]]:
@@ -471,8 +487,14 @@ class Walker:
                 skips = 0
                 while True:
                     try:
+                        n0 = self.res.insns
                         uc.emu_start(start, 0, count=self.max_insns)
                         why = "insn-cap"
+                        if self.res.insns - n0 < self.max_insns:
+                            # Unicorn returns as if done when the guest raises a CPU exception (a divide by a zero
+                            # the walk's made-up data produced): without this the rest of the path is lost, and how
+                            # much of a function is walked depends on the data earlier walks left in memory
+                            raise UcError(UC_ERR_EXCEPTION)
                     except _Stop as e:
                         why = str(e)
                     except UcError as e:
@@ -483,8 +505,9 @@ class Walker:
                         ins = self.decode(pc)
                         if ins is not None and not ins.kind and skips < 4096 and self.base <= pc < self.end:
                             skips += 1
-                            self.res.faults["skipped " + (ins.mnem if "INSN" in why else "mem")] = \
-                                self.res.faults.get("skipped " + (ins.mnem if "INSN" in why else "mem"), 0) + 1
+                            key = "skipped " + (ins.mnem if "INSN" in why else ins.mnem + " (cpu exception)"
+                                                if "EXCEPTION" in why else "mem")
+                            self.res.faults[key] = self.res.faults.get(key, 0) + 1
                             st.done.discard(pc)      # the hook marked it before Unicorn failed
                             st.done.add(pc)
                             start = pc + ins.size
