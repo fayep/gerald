@@ -130,3 +130,47 @@ def test_blocks_needing_avx512_or_xop_are_tagged():
     assert r.needs.get(0x100E) == "XOP"
     assert 0x1000 not in r.needs and 0x1016 not in r.needs
     assert walk._extension(bytes([0x8F, 0xC0])) == ""                     # pop rax: not XOP
+
+
+def test_image_base_kept_in_a_volatile_register_across_a_call():
+    # exe+0x4cc10ac: lea r9, [image base] ; call f ; ... switch through r9 (MSVC keeps it: f leaves r9 alone)
+    code = {
+        0x1000: bytes([0x4C, 0x8D, 0x0D, 0xF9, 0xEF, 0xFF, 0xFF,  # lea r9, [rip - 0x1007] = image base
+                       0xE8, 0x44, 0x00, 0x00, 0x00,              # 0x1007 call 0x1050
+                       0x89, 0xC8,                                # 0x100c mov eax, ecx
+                       0x83, 0xF8, 0x01,                          # cmp eax, 1
+                       0x77, 0x2B,                                # 0x1011 ja 0x103e
+                       0x41, 0x8B, 0x84, 0x81, 0x00, 0x11, 0x00, 0x00,  # mov eax, [r9 + rax*4 + 0x1100]
+                       0x4C, 0x01, 0xC8,                          # add rax, r9
+                       0xFF, 0xE0]),                              # 0x101e jmp rax
+        0x1030: bytes([0xC3]),
+        0x1038: bytes([0xC3]),
+        0x103E: bytes([0xC3]),
+        0x1050: bytes([0xC3]),                                    # f: leaves r9 alone
+        0x1100: _table(0x1030, 0x1038),
+    }
+    r = walk.build(_pe(code, {0x1000: 0x1040, 0x1050: 0x1051}))
+    assert r.entries.get(0x1030) == "switch-case" and r.entries.get(0x1038) == "switch-case"
+
+
+def test_virtual_tail_call_after_a_compare_is_not_a_switch():
+    code = {0x1000: bytes([0x83, 0xFA, 0x01,                      # cmp edx, 1
+                           0x77, 0x06,                            # ja 0x100b
+                           0x48, 0x8B, 0x01,                      # mov rax, [rcx]
+                           0xFF, 0x60, 0x20,                      # jmp [rax + 0x20]  (virtual tail call)
+                           0xC3])}
+    r = walk.build(_pe(code, {0x1000: 0x100C}))
+    assert 0x1008 not in r.switches
+    assert "switch" not in r.unresolved.get(0x1008, "")
+
+
+def test_path_continues_past_a_rep_string_op():
+    code = {0x1000: bytes([0xB9, 0x10, 0x00, 0x00, 0x00,     # mov ecx, 16
+                           0x48, 0x8D, 0x7C, 0x24, 0x08,     # lea rdi, [rsp + 8]
+                           0xF3, 0xAB,                       # 0x100a rep stosd
+                           0x85, 0xD2,                       # test edx, edx
+                           0x74, 0x01,                       # 0x100e jz 0x1011
+                           0x90,                             # 0x1010 nop
+                           0xC3])}                           # 0x1011 ret
+    r = walk.build(_pe(code, {0x1000: 0x1012}))
+    assert r.entries.get(0x1010) == "fallthrough" and 0x1011 in r.entries

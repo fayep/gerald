@@ -73,6 +73,8 @@ for _i in range(8, 16):
         _PARENT[getattr(cx, f"X86_REG_R{_i}{_sfx}")] = _w
 _VOLATILE = [ux.UC_X86_REG_RAX, ux.UC_X86_REG_RCX, ux.UC_X86_REG_RDX, ux.UC_X86_REG_R8,
              ux.UC_X86_REG_R9, ux.UC_X86_REG_R10, ux.UC_X86_REG_R11]
+_UC_TO_CS = {ux.UC_X86_REG_RCX: cx.X86_REG_RCX, ux.UC_X86_REG_RDX: cx.X86_REG_RDX, ux.UC_X86_REG_R8: cx.X86_REG_R8,
+             ux.UC_X86_REG_R9: cx.X86_REG_R9, ux.UC_X86_REG_R10: cx.X86_REG_R10, ux.UC_X86_REG_R11: cx.X86_REG_R11}
 _ARGS = [ux.UC_X86_REG_RCX, ux.UC_X86_REG_RDX, ux.UC_X86_REG_R8, ux.UC_X86_REG_R9]
 
 _JCC = {"ja", "jae", "jb", "jbe", "je", "jne", "jg", "jge", "jl", "jle", "jo", "jno", "jp", "jnp",
@@ -330,6 +332,15 @@ class Walker:
             if va == self.sw_jmp:
                 raise _Stop("case")
             self.sw_n += 1
+            ins = self.decode(va)
+            if ins is not None and ins.kind == "jmp" and ins.imm is None:
+                # another switch on the way (a case of an outer switch that dispatches again on the same index,
+                # exe+0x2bf77e8 -> 0x2bf780a): follow it with this index's registers, so the inner switch sees
+                # exactly the indices whose outer case leads to it
+                t, _ = self._target(va, ins)
+                if t is None or not self.in_function(t, self.st.func):
+                    raise _Stop("left")
+                uc.reg_write(ux.UC_X86_REG_RIP, t)
             return
         st = self.st
         if va >= STUBS:
@@ -343,6 +354,13 @@ class Walker:
             raise _Stop("undecodable")
         if ins.isa:
             self.res.isa_sites[va - self.base] = ins.isa
+        if ins.writes is None:
+            st.consts.clear()
+        elif ins.writes:
+            for r in ins.writes:
+                st.consts.pop(r, None)
+            if ins.kind == "lea" and len(ins.writes) == 1:
+                st.consts[next(iter(ins.writes))] = ins.imm     # a rip-relative address: fixed at link time
         k = ins.kind
         nxt = va + ins.size
         if not k:
@@ -363,6 +381,12 @@ class Walker:
                     st.bounds[nxt] = (reg, m + 1, uc.context_save())
             if ins.mnem == "cpuid":
                 self.add_entry(nxt, "after-cpuid")   # FEX ends a block at cpuid
+            if ins.mnem.startswith("rep"):
+                # a rep string op: Unicorn calls this hook once per repetition, and the second looks like a join,
+                # which ended the path here whenever the made-up count was over 1 (exe+0x4d839e9). Its memory
+                # effect on made-up data doesn't matter: run it as finished (count 0) and go on
+                uc.reg_write(ux.UC_X86_REG_RCX, 0)
+                uc.reg_write(ux.UC_X86_REG_RIP, nxt)
             return
         if k == "cmp":
             st.last_cmp = (ins.reg, ins.imm)
@@ -418,8 +442,13 @@ class Walker:
                                                      noreturn)
             if noreturn:
                 raise _Stop("call-at-end")   # noreturn call as the last instruction of the function
+            # the callee isn't run, so the volatile registers are unknown after it, except a link-time constant:
+            # MSVC's whole-program register allocation keeps one (the image base from `lea r9, [rip - x]`,
+            # exe+0x4cc10ac) across a call it knows leaves the register alone. Anything else is cleared: kept
+            # leftovers, even pointers into the image, reached memory and then indirect calls mid-instruction
             for r in _VOLATILE:
-                uc.reg_write(r, 0)
+                if r == ux.UC_X86_REG_RAX or st.consts.get(_UC_TO_CS.get(r)) != uc.reg_read(r):
+                    uc.reg_write(r, 0)
             uc.reg_write(ux.UC_X86_REG_RIP, nxt)
             return
         # jmp
@@ -442,7 +471,9 @@ class Walker:
         if t is not None and how == "rip-mem" and self.plausible_function(t):
             st.found.append((t, "tail-ptr"))
             raise _Stop("tail")
-        if st.bounds_for_jmp(va) is not None:
+        # a bounds check nearby makes it a switch only if the jmp can index a table: a register, or memory with an
+        # index register. `jmp [rax + 0x2c0]` after an unrelated compare is a virtual tail call, not a switch
+        if st.bounds_for_jmp(va) is not None and (ins.reg is not None or (ins.mem is not None and ins.mem[1])):
             st.switch_at = va
             raise _Stop("switch")
         if t is not None and self.plausible_function(t):
@@ -473,6 +504,8 @@ class Walker:
         # the two (MSVC's `lea r11, [image base]` for the table) must reach the case code, or a second switch there,
         # through the same register, enumerates against a stale base and finds nothing
         targets: dict[int, object] = {}
+        raw = set()          # every target any index produced, in the function or not
+        reached = 0          # indices that reached the jmp at all
         self.mode, self.sw_jmp, self.sw_n = "switch", jmp_va, 0
         try:
             for i in range(n):
@@ -481,14 +514,25 @@ class Walker:
                 if not self._run_to_jmp(arm, 256):
                     continue
                 t, _ = self._target(jmp_va, ins)
+                raw.add(t)
+                reached += 1
                 if t is not None and self.in_function(t, st.func) and t not in targets:
                     targets[t] = self.uc.context_save()
         finally:
             self.mode = "walk"
         self.res.switches[jmp_va - self.base] = len(targets)
         if not targets:
-            # every index led out of the function, or nowhere: a table we read wrongly, not an empty switch
-            self.res.unresolved.setdefault(jmp_va - self.base, f"switch: no case of {n} resolved")
+            if reached == 0:
+                self.res.unresolved.setdefault(jmp_va - self.base, f"switch: no index of {n} reached the jmp "
+                                                                   f"from its bounds check")
+            elif reached > 1 and len(raw) == 1:
+                # the target doesn't depend on the index: an indirect tail jump that happens to follow a compare
+                self.res.switches.pop(jmp_va - self.base, None)
+                self.res.unresolved.setdefault(jmp_va - self.base, f"jmp {ins.ops} (indirect; target independent of "
+                                                                   f"the bounds check before it, so not a switch)")
+            else:
+                # indices lead to different places, none in the function: a table we read wrongly
+                self.res.unresolved.setdefault(jmp_va - self.base, f"switch: no case of {n} resolved")
         for t, case_ctx in targets.items():
             self.add_entry(t, "switch-case")
             st.queue(t, None, case_ctx)
@@ -504,8 +548,8 @@ class Walker:
                 self.uc.emu_start(pc, 0, count=budget)
                 if self.sw_n >= budget:
                     return False      # the budget ran out before the jmp
-            except _Stop:
-                return True
+            except _Stop as e:
+                return str(e) == "case"
             except UcError:
                 pass
             budget -= max(self.sw_n, 1)
@@ -539,6 +583,7 @@ class Walker:
                 if ctx is not None:
                     uc.context_restore(ctx)
                 st.switch_at = None
+                st.consts.clear()           # a path resumed from saved registers: nothing known to be a constant
                 skips = 0
                 while True:
                     try:
@@ -633,6 +678,7 @@ class _FuncState:
         self.bounds: dict[int, tuple] = {}     # in-range arm va -> (index reg, count, context)
         self.last_cmp = None
         self.switch_at = None
+        self.consts: dict[int, int] = {}   # capstone register -> rip-relative address a lea put there (this path)
 
     def queue(self, va: int, uc, ctx=None):
         if va in self.done or va in self.queued:
