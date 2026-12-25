@@ -86,3 +86,31 @@ def test_switch_bounded_by_a_mask():
     }
     r = walk.build(_pe(code, {0x1000: 0x1030}))
     assert r.entries.get(0x1020) == "switch-case" and r.entries.get(0x1028) == "switch-case"
+
+
+def _selfrel(base: int, *targets: int) -> bytes:
+    return b"".join(struct.pack("<i", t - base) for t in targets)
+
+
+def test_clang_switch_with_work_between_the_check_and_the_jmp():
+    # the 7th Guest's ISPC code at exe+0x2b8be8: and eax, 63 ; cmp eax, 16 ; mov [rsp+x], r10 ; ja default ;
+    # AVX work Unicorn lacks ; lea rdx, [table] ; movsxd rax, [rdx+rax*4] ; add rax, rdx ; jmp rax
+    code = {
+        0x1000: bytes([0x89, 0xC8,                                  # mov eax, ecx
+                       0x83, 0xE0, 0x3F,                            # and eax, 63
+                       0x83, 0xF8, 0x01,                            # cmp eax, 1
+                       0x4C, 0x89, 0x94, 0x24, 0x00, 0x02, 0x00, 0x00,  # mov [rsp+0x200], r10
+                       0x77, 0x2E,                                  # 0x1010 ja 0x1040 (default)
+                       0xC4, 0xE3, 0x7D, 0x19, 0xCA, 0x01,          # 0x1012 vextractf128 xmm2, ymm1, 1
+                       0x48, 0x8D, 0x15, 0xE1, 0x00, 0x00, 0x00,    # 0x1018 lea rdx, [rip + 0xe1] = 0x1100
+                       0x48, 0x63, 0x04, 0x82,                      # 0x101f movsxd rax, [rdx + rax*4]
+                       0x48, 0x01, 0xD0,                            # 0x1023 add rax, rdx
+                       0xFF, 0xE0]),                                # 0x1026 jmp rax
+        0x1030: bytes([0xC3]),
+        0x1038: bytes([0xC3]),
+        0x1040: bytes([0xC3]),
+        0x1100: _selfrel(0x1100, 0x1030, 0x1038) + _selfrel(0x1100, 0x1F00, 0x1F10),   # a neighbour's table after
+    }
+    r = walk.build(_pe(code, {0x1000: 0x1050}))
+    assert r.entries.get(0x1030) == "switch-case" and r.entries.get(0x1038) == "switch-case"
+    assert r.switches[0x1026] == 2          # the cmp's bound (2), not the mask's (64)

@@ -94,6 +94,7 @@ class Insn:
     imm: int | None = None  # direct target, or cmp immediate
     reg: int | None = None  # register operand (indirect target / cmp index), capstone id
     mem: tuple | None = None  # (base, index, scale, disp) for memory operands
+    writes: frozenset | None = None  # registers written (parents; X86_REG_EFLAGS for the flags); None: unknown
 
 
 @dataclass
@@ -214,6 +215,10 @@ class Walker:
         if i is None:
             return None
         ins = Insn(i.size, i.mnemonic, i.op_str)
+        try:
+            ins.writes = frozenset(_PARENT.get(r, r) for r in i.regs_access()[1])
+        except capstone.CsError:
+            pass
         m = i.mnemonic
         if m == "call" or m == "jmp" or m in _JCC:
             ins.kind = "call" if m == "call" else "jmp" if m == "jmp" else "jcc"
@@ -299,6 +304,7 @@ class Walker:
         if self.mode == "switch":
             if va == self.sw_jmp:
                 raise _Stop("case")
+            self.sw_n += 1
             return
         st = self.st
         if va >= STUBS:
@@ -313,7 +319,11 @@ class Walker:
         k = ins.kind
         nxt = va + ins.size
         if not k:
-            st.last_cmp = None
+            # a compare holds for the jcc after it until something writes the flags or the compared register:
+            # compilers schedule other work between them (clang: `cmp eax, 16; mov [rsp+x], r10; ja default`)
+            if st.last_cmp and (ins.writes is None or cx.X86_REG_EFLAGS in ins.writes
+                                or _PARENT[st.last_cmp[0]] in ins.writes):
+                st.last_cmp = None
             if ins.mnem == "and":
                 # `and idx, 2^k - 1` bounds a switch as a cmp + ja does (MSVC, for a table indexed by a bit field)
                 regname, _, imm = ins.ops.partition(", ")
@@ -436,17 +446,12 @@ class Walker:
         # the two (MSVC's `lea r11, [image base]` for the table) must reach the case code, or a second switch there,
         # through the same register, enumerates against a stale base and finds nothing
         targets: dict[int, object] = {}
-        self.mode, self.sw_jmp = "switch", jmp_va
+        self.mode, self.sw_jmp, self.sw_n = "switch", jmp_va, 0
         try:
             for i in range(n):
                 self.uc.context_restore(ctx)
                 self.uc.reg_write(u, i)
-                try:
-                    self.uc.emu_start(arm, 0, count=256)
-                    continue          # didn't reach the jmp within the budget
-                except _Stop:
-                    pass
-                except UcError:
+                if not self._run_to_jmp(arm, 256):
                     continue
                 t, _ = self._target(jmp_va, ins)
                 if t is not None and self.in_function(t, st.func) and t not in targets:
@@ -460,6 +465,29 @@ class Walker:
         for t, case_ctx in targets.items():
             self.add_entry(t, "switch-case")
             st.queue(t, None, case_ctx)
+
+    def _run_to_jmp(self, start: int, budget: int) -> bool:
+        """Run a switch index from its bounds check to the jmp (switch mode). An instruction Unicorn can't run (AVX
+        it lacks, a divide by made-up zero) is stepped over as in the walk, or ISPC/clang code, which computes
+        vectors between the check and the jmp, resolves no case at all. False if the jmp isn't reached."""
+        pc = start
+        while budget > 0:
+            self.sw_n = 0
+            try:
+                self.uc.emu_start(pc, 0, count=budget)
+                if self.sw_n >= budget:
+                    return False      # the budget ran out before the jmp
+            except _Stop:
+                return True
+            except UcError:
+                pass
+            budget -= max(self.sw_n, 1)
+            pc = self.uc.reg_read(ux.UC_X86_REG_RIP)
+            ins = self.decode(pc)
+            if ins is None or ins.kind or not self.base <= pc < self.end:
+                return False
+            pc += ins.size
+        return False
 
     # ---------------------------------------------------------------- per function
     def walk_function(self, func: int) -> list[tuple[int, str]]:
