@@ -117,6 +117,7 @@ class Insn:
     mem: tuple | None = None  # (base, index, scale, disp) for memory operands
     writes: frozenset | None = None  # registers written (parents; X86_REG_EFLAGS for the flags); None: unknown
     isa: str = ""           # "AVX-512" (EVEX) or "XOP": an extension the code needs that CPUID may not report
+    tload: bool = False     # mov/movsxd r32, [base + idx*4 + disp]: a jump-table load (mem, reg = destination)
 
 
 @dataclass
@@ -262,6 +263,13 @@ class Walker:
         elif m == "lea" and len(i.operands) == 2 and i.operands[1].mem.base == cx.X86_REG_RIP:
             ins.kind = "lea"
             ins.imm = va + i.size + i.operands[1].mem.disp
+        elif m in ("mov", "movsxd") and len(i.operands) == 2 and i.operands[1].type == cx.X86_OP_MEM \
+                and i.operands[1].size == 4 and i.operands[1].mem.scale == 4 and i.operands[1].mem.index \
+                and i.operands[1].mem.base not in (0, cx.X86_REG_RIP) and i.operands[0].reg in _PARENT:
+            ins.tload = True
+            op = i.operands[1]
+            ins.reg = i.operands[0].reg
+            ins.mem = (op.mem.base, op.mem.index, op.mem.scale, op.mem.disp, op.mem.segment)
         elif m == "cmp" and len(i.operands) == 2 and i.operands[0].type == cx.X86_OP_REG \
                 and i.operands[1].type == cx.X86_OP_IMM and i.operands[0].reg in _PARENT:
             ins.kind = "cmp"
@@ -363,6 +371,10 @@ class Walker:
                 st.consts[next(iter(ins.writes))] = ins.imm     # a rip-relative address: fixed at link time
         k = ins.kind
         nxt = va + ins.size
+        if ins.tload:
+            b = self._reg(ins.mem[0])
+            if b is not None:
+                st.last_load = (va, b + ins.mem[3], b, ins.mnem == "movsxd", _PARENT[ins.reg])
         if not k:
             # a compare holds for the jcc after it until something writes the flags or the compared register:
             # compilers schedule other work between them (clang: `cmp eax, 16; mov [rsp+x], r10; ja default`)
@@ -468,6 +480,12 @@ class Walker:
             # an intra-function indirect jump: a switch. Enumerate it if a bounds check led here.
             st.switch_at = va
             raise _Stop("switch")
+        ld = st.last_load
+        if ins.reg is not None and ld is not None and 0 < va - ld[0] < 0x40 and _PARENT.get(ins.reg) == ld[4]:
+            # a register loaded from a jump table just before (no bounds check: the index's range comes from its
+            # type or an earlier check, exe+0x24bd0ba): a switch, whose cases are read from the table
+            st.switch_at = va
+            raise _Stop("switch")
         if t is not None and how == "rip-mem" and self.plausible_function(t):
             st.found.append((t, "tail-ptr"))
             raise _Stop("tail")
@@ -494,11 +512,19 @@ class Walker:
     # ---------------------------------------------------------------- switches
     def _enumerate_switch(self, st, jmp_va: int):
         found = st.bounds_for_jmp(jmp_va)
+        ins = self.decoded[jmp_va]
+        scanned = self._scan_table(st, jmp_va, ins, found[1][1] if found else None)
         if found is None:
-            self.res.unresolved.setdefault(jmp_va - self.base, "switch with no bounds check")
+            if not scanned:
+                self.res.unresolved.setdefault(jmp_va - self.base, "switch with no bounds check")
+                return
+            self.res.switches[jmp_va - self.base] = len(scanned)
+            ctx = self.uc.context_save()
+            for t in scanned:
+                self.add_entry(t, "switch-case")
+                st.queue(t, None, ctx)
             return
         arm, (capreg, n, ctx) = found
-        ins = self.decoded[jmp_va]
         u = _GPR64[_PARENT[capreg]]
         # each case resumes with the registers it had at the jmp, not those at the bounds check: what runs between
         # the two (MSVC's `lea r11, [image base]` for the table) must reach the case code, or a second switch there,
@@ -520,6 +546,11 @@ class Walker:
                     targets[t] = self.uc.context_save()
         finally:
             self.mode = "walk"
+        jctx = None
+        for t in scanned:             # cases the table holds that no index reached (the index copied before
+            if t not in targets:      # the bounds check, exe+0x429a5a0: varying the checked register changes nothing)
+                jctx = jctx or self.uc.context_save()
+                targets[t] = jctx
         self.res.switches[jmp_va - self.base] = len(targets)
         if not targets:
             if reached == 0:
@@ -536,6 +567,27 @@ class Walker:
         for t, case_ctx in targets.items():
             self.add_entry(t, "switch-case")
             st.queue(t, None, case_ctx)
+
+    def _scan_table(self, st, jmp_va: int, ins, n: int | None) -> list[int]:
+        """The cases a jump table holds, read from the table the walk saw loaded just before this jmp (MSVC: base +
+        rva entries; clang: table + signed offsets). n entries when a bounds check gave the count, else until an
+        entry leads out of the function or off code (at most MAX_SWITCH)."""
+        ld = st.last_load
+        if ld is None or ins.reg is None or not 0 < jmp_va - ld[0] < 0x40 or _PARENT.get(ins.reg) != ld[4]:
+            return []
+        _, table, base, signed, _ = ld
+        out = []
+        for k in range(n if n else MAX_SWITCH):
+            try:
+                e = struct.unpack("<i" if signed else "<I", bytes(self.uc.mem_read(table + 4 * k, 4)))[0]
+            except UcError:
+                break
+            t = (base + e) & 0xFFFFFFFFFFFFFFFF
+            if not (self.base <= t < self.end and self.pe.is_code(t - self.base) and self.in_function(t, st.func)):
+                break
+            if t not in out:
+                out.append(t)
+        return out
 
     def _run_to_jmp(self, start: int, budget: int) -> bool:
         """Run a switch index from its bounds check to the jmp (switch mode). An instruction Unicorn can't run (AVX
@@ -584,6 +636,7 @@ class Walker:
                     uc.context_restore(ctx)
                 st.switch_at = None
                 st.consts.clear()           # a path resumed from saved registers: nothing known to be a constant
+                st.last_load = None
                 skips = 0
                 while True:
                     try:
@@ -679,6 +732,7 @@ class _FuncState:
         self.last_cmp = None
         self.switch_at = None
         self.consts: dict[int, int] = {}   # capstone register -> rip-relative address a lea put there (this path)
+        self.last_load = None   # (va, table address, base value, signed, destination register): the last table load
 
     def queue(self, va: int, uc, ctx=None):
         if va in self.done or va in self.queued:

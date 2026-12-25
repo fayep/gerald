@@ -174,3 +174,39 @@ def test_path_continues_past_a_rep_string_op():
                            0xC3])}                           # 0x1011 ret
     r = walk.build(_pe(code, {0x1000: 0x1012}))
     assert r.entries.get(0x1010) == "fallthrough" and 0x1011 in r.entries
+
+
+def test_switch_indexed_by_a_copy_made_before_the_bounds_check():
+    # exe+0x429a590: mov r13d, edx ; cmp edx, N ; ja default ; ... table indexed by r13: varying edx changes nothing,
+    # so the cases come from reading the table the walk saw loaded
+    code = {
+        0x1000: bytes([0x41, 0x89, 0xD5,                          # mov r13d, edx
+                       0x83, 0xFA, 0x02,                          # cmp edx, 2
+                       0x77, 0x3B,                                # 0x1006 ja 0x1043
+                       0x4C, 0x8D, 0x1D, 0xF1, 0xEF, 0xFF, 0xFF,  # 0x1008 lea r11, [rip - 0x100f] = image base
+                       0x43, 0x8B, 0x84, 0xAB, 0x00, 0x11, 0x00, 0x00,  # 0x100f mov eax, [r11 + r13*4 + 0x1100]
+                       0x4C, 0x01, 0xD8,                          # 0x1017 add rax, r11
+                       0xFF, 0xE0]),                              # 0x101a jmp rax
+        0x1030: bytes([0xC3]), 0x1038: bytes([0xC3]), 0x1040: bytes([0xC3]), 0x1043: bytes([0xC3]),
+        0x1100: _table(0x1030, 0x1038, 0x1040),
+    }
+    r = walk.build(_pe(code, {0x1000: 0x1050}))
+    assert all(r.entries.get(t) == "switch-case" for t in (0x1030, 0x1038, 0x1040))
+    assert r.switches[0x101A] == 3
+
+
+def test_unbounded_table_jump_is_read_from_its_table():
+    # exe+0x24bd0a3: mov eax, [rdx + 4] ; dec eax ; ... mov eax, [r11 + rcx*4 + table] ; add rax, r11 ; jmp rax
+    code = {
+        0x1000: bytes([0x8B, 0x42, 0x04,                          # mov eax, [rdx + 4]  (made-up: 0)
+                       0xFF, 0xC8,                                # dec eax
+                       0x48, 0x63, 0xC8,                          # movsxd rcx, eax
+                       0x4C, 0x8D, 0x1D, 0xF1, 0xEF, 0xFF, 0xFF,  # 0x1008 lea r11, [rip - 0x100f] = image base
+                       0x41, 0x8B, 0x84, 0x8B, 0x00, 0x11, 0x00, 0x00,  # 0x100f mov eax, [r11 + rcx*4 + 0x1100]
+                       0x4C, 0x01, 0xD8,                          # add rax, r11
+                       0xFF, 0xE0]),                              # 0x101a jmp rax
+        0x1030: bytes([0xC3]), 0x1038: bytes([0xC3]),
+        0x1100: _table(0x1030, 0x1038),
+    }
+    r = walk.build(_pe(code, {0x1000: 0x1040}))
+    assert r.entries.get(0x1030) == "switch-case" and r.entries.get(0x1038) == "switch-case"
