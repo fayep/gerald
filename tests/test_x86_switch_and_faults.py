@@ -114,3 +114,19 @@ def test_clang_switch_with_work_between_the_check_and_the_jmp():
     r = walk.build(_pe(code, {0x1000: 0x1050}))
     assert r.entries.get(0x1030) == "switch-case" and r.entries.get(0x1038) == "switch-case"
     assert r.switches[0x1026] == 2          # the cmp's bound (2), not the mask's (64)
+
+
+def test_blocks_needing_avx512_or_xop_are_tagged():
+    code = {0x1000: bytes([0x85, 0xC9,                                    # test ecx, ecx
+                           0x74, 0x0A,                                    # jz 0x100e
+                           0x62, 0xF1, 0x7C, 0x48, 0x28, 0xC1,            # 0x1004 vmovaps zmm0, zmm1 (EVEX)
+                           0xEB, 0x0A,                                    # jmp 0x1016
+                           0x90, 0x90,
+                           0x8F, 0xE8, 0x78, 0xC2, 0xC1, 0x08,            # 0x100e vprotd xmm0, xmm1, 8 (XOP)
+                           0xEB, 0x00,                                    # jmp 0x1016
+                           0xC3])}                                        # 0x1016 ret
+    r = walk.build(_pe(code, {0x1000: 0x1017}))
+    assert r.needs.get(0x1004) == "AVX-512"
+    assert r.needs.get(0x100E) == "XOP"
+    assert 0x1000 not in r.needs and 0x1016 not in r.needs
+    assert walk._extension(bytes([0x8F, 0xC0])) == ""                     # pop rax: not XOP

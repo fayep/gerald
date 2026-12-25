@@ -24,6 +24,7 @@ found.
 """
 from __future__ import annotations
 
+import bisect
 import struct
 import sys
 import time
@@ -85,6 +86,24 @@ class _Stop(Exception):
     pass
 
 
+_LEGACY_PREFIXES = frozenset(b"\x66\x67\xf2\xf3\x2e\x36\x3e\x26\x64\x65\xf0")
+
+
+def _extension(code: bytes) -> str:
+    """The extension an instruction's encoding belongs to, by prefix: in 64-bit mode 0x62 is always EVEX
+    (BOUND doesn't exist there) and 0x8F with a map select of 8 or more is XOP (POP r/m has reg 0, so map < 8)."""
+    k = 0
+    while k < len(code) and code[k] in _LEGACY_PREFIXES:
+        k += 1
+    if k + 1 >= len(code):
+        return ""
+    if code[k] == 0x62:
+        return "AVX-512"
+    if code[k] == 0x8F and code[k + 1] & 0x1F >= 8:
+        return "XOP"
+    return ""
+
+
 @dataclass
 class Insn:
     size: int
@@ -95,6 +114,7 @@ class Insn:
     reg: int | None = None  # register operand (indirect target / cmp index), capstone id
     mem: tuple | None = None  # (base, index, scale, disp) for memory operands
     writes: frozenset | None = None  # registers written (parents; X86_REG_EFLAGS for the flags); None: unknown
+    isa: str = ""           # "AVX-512" (EVEX) or "XOP": an extension the code needs that CPUID may not report
 
 
 @dataclass
@@ -111,6 +131,10 @@ class Result:
     unresolved: dict[int, str] = field(default_factory=dict)    # indirect jmp/call sites we couldn't resolve
     switches: dict[int, int] = field(default_factory=dict)      # jmp site rva -> cases resolved
     faults: dict[str, int] = field(default_factory=dict)        # path-abandon reasons
+    # entry rva -> the extension its block needs (AVX-512, XOP): code a CPU without it never runs, if the
+    # program picks its paths by CPUID; a translator without it can't decode it either
+    needs: dict[int, str] = field(default_factory=dict)
+    isa_sites: dict[int, str] = field(default_factory=dict)    # instruction rva -> extension, as the walk met them
     insns: int = 0
 
 
@@ -215,6 +239,7 @@ class Walker:
         if i is None:
             return None
         ins = Insn(i.size, i.mnemonic, i.op_str)
+        ins.isa = _extension(code)
         try:
             ins.writes = frozenset(_PARENT.get(r, r) for r in i.regs_access()[1])
         except capstone.CsError:
@@ -316,6 +341,8 @@ class Walker:
         ins = self.decode(va)
         if ins is None:
             raise _Stop("undecodable")
+        if ins.isa:
+            self.res.isa_sites[va - self.base] = ins.isa
         k = ins.kind
         nxt = va + ins.size
         if not k:
@@ -658,4 +685,11 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
         if log and n % 5000 == 0:
             print(f"[gerald-x86] {n} functions, {len(w.res.entries)} entries, {len(work)} queued, "
                   f"{w.res.insns} insns, {time.time() - t0:.0f}s", file=log, flush=True)
+    # each extension site tags the block that holds it: the nearest entry at or below (a block ends at control
+    # flow, and whatever follows control flow is an entry of its own)
+    starts = sorted(w.res.entries)
+    for site, ext in w.res.isa_sites.items():
+        i = bisect.bisect_right(starts, site) - 1
+        if i >= 0:
+            w.res.needs[starts[i]] = ext
     return w.res

@@ -13,6 +13,9 @@ Walks an x86-64 PE and writes:
                   plus the chained fragments right after it); the list shows every range when there is more than one
   <out>.owners    "rva owner" per entry: the function whose walk first reached it (reachability grouping, covering
                   leaf code without .pdata too)
+  <out>.needs     "rva extension" per entry whose block holds an AVX-512 (EVEX) or XOP instruction: code a program
+                  that picks paths by CPUID never runs on a CPU that doesn't report the extension (and a translator
+                  without it can't decode); listed so a consumer can leave it out or not count it as missing
   <out>.summary   counts
 """
 import argparse, collections, json, sys, time
@@ -48,6 +51,9 @@ with open(a.out + ".unresolved", "w") as f:
 with open(a.out + ".owners", "w") as f:
     for rva in sorted(r.owners):
         f.write(f"{rva:#x} {r.owners[rva]:#x}\n")
+with open(a.out + ".needs", "w") as f:
+    for rva in sorted(r.needs):
+        f.write(f"{rva:#x} {r.needs[rva]}\n")
 with open(a.out + ".functions", "w") as f:
     for b in sorted(p.functions):
         _, end = p.extent(b)
@@ -63,6 +69,7 @@ summary = {
     "returns": len(r.returns), "noreturn_calls": sum(1 for v in r.returns.values() if v[3]),
     "switches": len(r.switches), "switch_cases": sum(r.switches.values()),
     "unresolved": len(r.unresolved),
+    "needs": dict(collections.Counter(r.needs.values()).most_common()),
     "split_functions": split, "fragments": len(p.fragments),
     "cold_fragments": sum(1 for b, (e, o) in p.fragments.items() if not (p.extent(o)[0] <= b < p.extent(o)[1])),
     "faults": dict(sorted(r.faults.items(), key=lambda x: -x[1])[:20]),
