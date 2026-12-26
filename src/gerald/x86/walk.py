@@ -25,6 +25,7 @@ found.
 from __future__ import annotations
 
 import bisect
+import re
 import struct
 import sys
 import time
@@ -89,6 +90,10 @@ _PRIVILEGED = {"sti", "cli", "hlt", "in", "out", "insb", "insw", "insd", "outsb"
                "lmsw", "iretq", "iretd", "iret", "int1", "into"}
 # in-range arm and index count for an unsigned bounds check `cmp idx, N` followed by...
 _BOUND = {"ja": ("fall", 1), "jae": ("fall", 0), "jbe": ("taken", 1), "jb": ("taken", 0)}
+
+
+# lea r64, [rip + disp32]
+_LEA_RIP = re.compile(rb"[\x48\x4c]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d](?=(....))", re.S)
 
 
 class _Stop(Exception):
@@ -220,6 +225,8 @@ class Walker:
         uc.hook_add(UC_HOOK_MEM_FETCH_UNMAPPED, lambda *a: False)
         uc.hook_add(UC_HOOK_CODE, self._on_code)
         self.res = Result()
+        self.tables: set[int] = set()    # self-relative jump tables a switch was read from: a lea to one isn't a function's
+        self._lea_targets: set[int] | None = None
         self.mode = "walk"      # "walk" or "switch" (re-running a switch case: stop at the jmp)
 
     # ---------------------------------------------------------------- helpers
@@ -333,6 +340,15 @@ class Walker:
             except UcError:
                 return None, "unreadable"
         return None, "?"
+
+    def lea_targets(self) -> set[int]:
+        """Every va a rip-relative lea in the code refers to, found by its bytes (so before any walk gets there; a
+        match inside another instruction adds a stray one)."""
+        if self._lea_targets is None:
+            self._lea_targets = {self.base + lo + m.end() + 4 + struct.unpack("<i", m.group(1))[0]
+                                 for lo, hi in self.pe.code_ranges()
+                                 for m in _LEA_RIP.finditer(self.pe.image[lo:hi])}
+        return self._lea_targets
 
     def add_entry(self, va: int, why: str):
         if self.base <= va < self.end and self.pe.is_code(va - self.base):
@@ -541,8 +557,9 @@ class Walker:
         rva = va - self.base
         if rva in self.func_starts and va != func:
             return False
-        o = self.owner(rva)
-        return o == func - self.base or (o is None and self.owner(func - self.base) is None)
+        # compared by owner, not with func itself: a walk that starts inside a function (an indirect call on made-up data)
+        # would otherwise take each of its branches for a tail call to a function of its own
+        return self.owner(rva) == self.owner(func - self.base)
 
     # ---------------------------------------------------------------- switches
     def _enumerate_switch(self, st, jmp_va: int):
@@ -581,6 +598,11 @@ class Walker:
                     targets[t] = self.uc.context_save()
         finally:
             self.mode = "walk"
+        if reached == n and len(raw) > 1:
+            # every index reached the jmp and they lead to different places: that is the whole switch. The count bounds
+            # the index, not the table, when a byte table maps one to the other (MSVC, exe+0x35dc7dd in Wanderer: 157
+            # indices, 4 slots, then the byte table), and reading n slots took cases from what follows
+            scanned = []
         jctx = None
         for t in scanned:             # cases the table holds that no index reached (the index copied before
             if t not in targets:      # the bounds check, exe+0x429a5a0: varying the checked register changes nothing)
@@ -606,13 +628,20 @@ class Walker:
     def _scan_table(self, st, jmp_va: int, ins, n: int | None) -> list[int]:
         """The cases a jump table holds, read from the table the walk saw loaded just before this jmp (MSVC: base +
         rva entries; clang: table + signed offsets). n entries when a bounds check gave the count, else until an
-        entry leads out of the function or off code (at most MAX_SWITCH)."""
+        entry leads out of the function or off code (at most MAX_SWITCH).
+
+        clang puts a function's tables back to back, each relative to itself. Read against this table's base, the next
+        one's entries are wrong by the distance between them, mostly mid-instruction, and in code without .pdata
+        nothing else ends the table: it ends where another lea's target begins (Wanderer's ISPC code, exe+0x2bc726)."""
         ld = st.last_load
         if ld is None or ins.reg is None or not 0 < jmp_va - ld[0] < 0x40 or _PARENT.get(ins.reg) != ld[4]:
             return []
         _, table, base, signed, _ = ld
         out = []
+        others = self.lea_targets() if table == base else ()
         for k in range(n if n else MAX_SWITCH):
+            if k and table + 4 * k in others:
+                break
             try:
                 e = struct.unpack("<i" if signed else "<I", bytes(self.uc.mem_read(table + 4 * k, 4)))[0]
             except UcError:
@@ -622,6 +651,8 @@ class Walker:
                 break
             if t not in out:
                 out.append(t)
+        if out and table == base:
+            self.tables.add(table)     # only once a jmp goes through it: made-up data also loads through code pointers
         return out
 
     def _run_to_jmp(self, start: int, budget: int) -> bool:
@@ -826,6 +857,8 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
         found = w.walk_function(f)
         w.st = None    # targets queued as functions are their own owners, not f's
         for t, how in found:
+            if how == "lea" and t in w.tables:
+                continue      # the address of a jump table in the code section, not of a function
             if t not in queued and w.base <= t < w.end and pe.is_code(t - w.base):
                 queued.add(t)
                 work.append(t)

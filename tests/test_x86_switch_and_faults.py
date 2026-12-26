@@ -210,3 +210,74 @@ def test_unbounded_table_jump_is_read_from_its_table():
     }
     r = walk.build(_pe(code, {0x1000: 0x1040}))
     assert r.entries.get(0x1030) == "switch-case" and r.entries.get(0x1038) == "switch-case"
+
+
+def _unbounded_selfrel(rva: int, table: int) -> bytes:
+    # movsxd rcx, [rdx + 4] ; lea rax, [table] ; movsxd rcx, [rax + rcx*4] ; add rcx, rax ; jmp rcx   (made-up index: 0)
+    return bytes([0x48, 0x63, 0x4A, 0x04, 0x48, 0x8D, 0x05]) + struct.pack("<i", table - (rva + 11)) \
+        + bytes([0x48, 0x63, 0x0C, 0x88, 0x48, 0x01, 0xC1, 0xFF, 0xE1])
+
+
+def test_self_relative_table_ends_where_the_next_begins():
+    # Wanderer's ISPC code (exe+0x2bc726): no .pdata, no bounds check, tables back to back in .text. The second one's
+    # entries read against the first one's base are 8 bytes short of its cases
+    first, second = 0x1100, 0x1108
+    code = {
+        0x1000: _unbounded_selfrel(0x1000, first),
+        0x1020: _unbounded_selfrel(0x1020, second),            # first table, case 0: a second switch
+        0x1038: bytes([0xC3]),                                    # first table, case 1
+        0x1050: bytes([0xC3]), 0x1060: bytes([0xC3]),             # second table's cases
+        first: _selfrel(first, 0x1020, 0x1038),
+        second: _selfrel(second, 0x1050, 0x1060),
+        0x1110: struct.pack("<i", 0x7FFFFFF),
+    }
+    pe = _pe(code, {0x1F00: 0x1F01})                              # an unrelated function: 0x1000 has no .pdata
+    r = walk.build(pe, seeds=[BASE + 0x1000])
+    cases = {a for a, k in r.kinds.items() if "switch-case" in k}
+    assert cases == {0x1020, 0x1038, 0x1050, 0x1060}
+    assert first not in r.functions and second not in r.functions  # a lea to a table isn't a function's address
+
+
+def test_bound_of_a_byte_mapped_switch_is_not_the_table_size():
+    # MSVC: cmp ecx, 3 ; ja ; lea r11, [image base] ; movzx eax, byte [r11 + rcx + bytes] ; mov eax, [r11 + rax*4 + table] ;
+    # add rax, r11 ; jmp rax   (4 indices, 2 slots, then bytes that also read as an address in the function)
+    code = {
+        0x1000: bytes([0x83, 0xF9, 0x03,                          # cmp ecx, 3
+                       0x77, 0x3B,                                # 0x1003 ja 0x1040
+                       0x4C, 0x8D, 0x1D, 0xF4, 0xEF, 0xFF, 0xFF,  # 0x1005 lea r11, [rip - 0x100c] = image base
+                       0x41, 0x0F, 0xB6, 0x84, 0x0B, 0x0C, 0x11, 0x00, 0x00])  # movzx eax, byte [r11 + rcx + 0x110c]
+                + _dispatch(0x1100),
+        0x1030: bytes([0xC3]), 0x1038: bytes([0xC3]), 0x1040: bytes([0xC3]),
+        0x1100: _table(0x1030, 0x1038, 0x1035),
+        0x110C: bytes([0, 1, 1, 0]),
+    }
+    r = walk.build(_pe(code, {0x1000: 0x1050}))
+    assert {a for a, k in r.kinds.items() if "switch-case" in k} == {0x1030, 0x1038}
+
+
+def test_walk_started_inside_a_function_keeps_its_branches():
+    code = {
+        0x1000: bytes([0x90, 0x90, 0x90, 0x90,
+                       0x85, 0xC9,                                # 0x1004 test ecx, ecx
+                       0x74, 0x02,                                # jz 0x100a
+                       0xEB, 0x02,                                # 0x1008 jmp 0x100c
+                       0x90, 0x90,
+                       0xC3]),                                    # 0x100c ret
+    }
+    r = walk.build(_pe(code, {0x1000: 0x100D}), seeds=[BASE + 0x1004])
+    assert r.functions == {0x1004}
+    assert not any(k & {"tail", "cond-tail"} for k in r.kinds.values())
+    assert 0x100A in r.entries and 0x100C in r.entries
+
+
+def test_function_read_as_data_is_still_a_function():
+    # The 7th Guest's leaf function at exe+0x133cc20 (no .pdata): a pointer to it was left where made-up data led a
+    # dword load, which doesn't make it a jump table
+    code = {
+        0x1000: bytes([0x48, 0x8D, 0x05, 0x39, 0x00, 0x00, 0x00,  # lea rax, [rip + 0x39] = 0x1040
+                       0x8B, 0x14, 0x88,                          # mov edx, [rax + rcx*4]
+                       0xC3]),
+        0x1040: bytes([0x8B, 0x02, 0xC3]),                        # mov eax, [rdx] ; ret
+    }
+    r = walk.build(_pe(code, {0x1000: 0x100B}))
+    assert 0x1040 in r.functions
