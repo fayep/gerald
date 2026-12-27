@@ -281,3 +281,34 @@ def test_function_read_as_data_is_still_a_function():
     }
     r = walk.build(_pe(code, {0x1000: 0x100B}))
     assert 0x1040 in r.functions
+
+
+def test_bounded_table_is_read_to_its_count_past_a_stray_lea_target(monkeypatch):
+    # A bounds check gives the count. Where no index runs to the jmp (AVX Unicorn lacks), the table is all there is,
+    # so the scan itself is checked: a rip-relative lea elsewhere that points at the table's second slot (or bytes
+    # inside another instruction that read as one) must not end it there. Only a table without a count ends at the
+    # next lea's target.
+    code = {
+        0x1000: bytes([0x89, 0xC8,                                  # mov eax, ecx
+                       0x83, 0xE0, 0x3F,                            # and eax, 63
+                       0x83, 0xF8, 0x01,                            # cmp eax, 1
+                       0x4C, 0x89, 0x94, 0x24, 0x00, 0x02, 0x00, 0x00,  # mov [rsp+0x200], r10
+                       0x77, 0x2E,                                  # 0x1010 ja 0x1040 (default)
+                       0xC4, 0xE3, 0x7D, 0x19, 0xCA, 0x01,          # 0x1012 vextractf128 xmm2, ymm1, 1
+                       0x48, 0x8D, 0x15, 0xE1, 0x00, 0x00, 0x00,    # 0x1018 lea rdx, [rip + 0xe1] = 0x1100
+                       0x48, 0x63, 0x04, 0x82,                      # 0x101f movsxd rax, [rdx + rax*4]
+                       0x48, 0x01, 0xD0,                            # 0x1023 add rax, rdx
+                       0xFF, 0xE0]),                                # 0x1026 jmp rax
+        0x1030: bytes([0xC3]),
+        0x1038: bytes([0xC3]),
+        0x1040: bytes([0xC3]),
+        0x1100: _selfrel(0x1100, 0x1030, 0x1038),
+        0x1200: bytes([0x48, 0x8D, 0x05]) + struct.pack("<i", 0x1104 - 0x1207) + bytes([0xC3]),   # lea rax, [0x1104]
+    }
+    scans = []
+    scan = walk.Walker._scan_table
+    monkeypatch.setattr(walk.Walker, "_scan_table",
+                        lambda self, st, jmp, ins, n: scans.append((n, scan(self, st, jmp, ins, n))) or scans[-1][1])
+    r = walk.build(_pe(code, {0x1000: 0x1050, 0x1200: 0x1208}))
+    assert r.entries.get(0x1030) == "switch-case" and r.entries.get(0x1038) == "switch-case"
+    assert scans == [(2, [BASE + 0x1030, BASE + 0x1038])]

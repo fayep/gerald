@@ -632,13 +632,16 @@ class Walker:
 
         clang puts a function's tables back to back, each relative to itself. Read against this table's base, the next
         one's entries are wrong by the distance between them, mostly mid-instruction, and in code without .pdata
-        nothing else ends the table: it ends where another lea's target begins (Wanderer's ISPC code, exe+0x2bc726)."""
+        nothing else ends the table: without a count it ends where another lea's target begins (Wanderer's ISPC code,
+        exe+0x2bc726)."""
         ld = st.last_load
         if ld is None or ins.reg is None or not 0 < jmp_va - ld[0] < 0x40 or _PARENT.get(ins.reg) != ld[4]:
             return []
         _, table, base, signed, _ = ld
         out = []
-        others = self.lea_targets() if table == base else ()
+        # only without a count: a bounds check's count is the table's, and a lea target found by its bytes (one inside
+        # another instruction too) could only cut real cases off it
+        others = self.lea_targets() if table == base and not n else ()
         for k in range(n if n else MAX_SWITCH):
             if k and table + 4 * k in others:
                 break
