@@ -40,6 +40,8 @@ ap.add_argument("--fexcheck", default="auto",
 ap.add_argument("--hostfeatures", help="the target's FEX host-feature bits (hex), as FEX_HOSTFEATURES")
 ap.add_argument("--seeds", help="file of extra entry rvas (hex, first field per line): any the walk never reaches is "
                 "walked as a function, e.g. entries a runtime was seen to use")
+ap.add_argument("--check", help="file (or .gz) of more rvas to judge for <out>.suspect like the walk's own entries "
+                "(hex, first field per line), without walking them: e.g. a translator's whole entry list")
 a = ap.parse_args()
 t0 = time.time()
 p = pe_mod.load(a.image)
@@ -53,7 +55,12 @@ if a.fexcheck != "no":
         tr = fexcheck.FexCheck(a.image, hf, exe)
     elif a.fexcheck != "auto":
         sys.exit(f"--fexcheck {a.fexcheck}: needs the binary and --hostfeatures (or FEX_HOSTFEATURES)")
-r = walk.build(p, max_functions=a.max_functions, max_insns=a.max_insns, extra_seeds=extra, translator=tr)
+check = ()
+if a.check:
+    import gzip
+    with (gzip.open(a.check, "rt") if a.check.endswith(".gz") else open(a.check)) as f:
+        check = [int(l.split()[0], 16) for l in f if l.strip()]
+r = walk.build(p, max_functions=a.max_functions, max_insns=a.max_insns, extra_seeds=extra, translator=tr, check=check)
 with open(a.out + ".entries", "w") as f:
     for rva in sorted(r.entries):
         f.write(f"{rva:#x} {r.entries[rva]}\n")

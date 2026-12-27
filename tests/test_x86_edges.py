@@ -124,3 +124,14 @@ def test_data_export_is_not_walked():
             image=bytes(img), functions=dict(pe.functions), exports={0x1800: "data_object"})
     r = walk.build(pe)
     assert 0x1800 not in r.entries
+
+
+def test_checked_entry_running_into_rejected_code_is_suspect():
+    # f1 @0x1000: nop ; nop ; ret. A listed entry at 0x1001 the walk makes no entry of; the translator rejects 0x1001
+    pe = _pe()
+    img = bytearray(pe.image)
+    img[0x1000:0x1003] = bytes([0x90, 0x90, 0xC3])
+    pe = PE(path=pe.path, base=pe.base, size=pe.size, entry=pe.entry, timestamp=0, sections=pe.sections,
+            image=bytes(img), functions={0x1000: 0x1003})
+    r = walk.build(pe, translator=_Translator({0x1001}), check=[0x1001])
+    assert 0x1001 in r.suspect and 0x1001 not in r.entries

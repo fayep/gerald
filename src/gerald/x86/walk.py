@@ -788,13 +788,15 @@ class _FuncState:
 
 def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = None,
           max_insns: int = 200_000, log=sys.stderr, extra_seeds: list[int] | None = None,
-          translator=None) -> Result:
+          translator=None, check=()) -> Result:
     """Walk from `seeds` (VAs; default: every .pdata function, export, entry and address-taken
     pointer) until no new function turns up. Returns the block-entry map.
 
     translator (fexcheck.FexCheck): asked which decoded instructions it would not translate; those, and only
     those, are the extension sites behind .needs and .suspect. Without one, extensions are told by encoding
-    (EVEX, XOP, opmask, TSX), which is what FEX lacks today but is a guess about it."""
+    (EVEX, XOP, opmask, TSX), which is what FEX lacks today but is a guess about it.
+
+    check (rvas): judged for .suspect like the walk's own entries, without being walked."""
     w = Walker(pe, max_insns)
     if seeds is None:
         seeds = sorted({pe.base + r for r in pe.functions} | {pe.base + r for r in pe.exports}
@@ -831,7 +833,7 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
         if log and n % 5000 == 0:
             print(f"[gerald-x86] {n} functions, {len(w.res.entries)} entries, {len(work)} queued, "
                   f"{w.res.insns} insns, {time.time() - t0:.0f}s", file=log, flush=True)
-    find_suspects(w, translator)
+    find_suspects(w, translator, check)
     # each extension site tags the block that holds it: the nearest entry at or below (a block ends at control
     # flow, and whatever follows control flow is an entry of its own)
     starts = sorted(w.res.entries)
@@ -842,12 +844,14 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
     return w.res
 
 
-def find_suspects(w: "Walker", translator=None):
+def find_suspects(w: "Walker", translator=None, check=()):
     """Fill w.res.suspect: every entry whose straight-line run (from the entry through its instructions until
     control flow or 256 instructions, through later entries it falls into) holds an overlapping instruction, a bad
     site, or an instruction needing an extension a translator lacks (AVX-512, XOP). Blocks the
-    walk recorded but never ran (a return site after a call that doesn't return) are decoded here too."""
-    base, entries = w.base, w.res.entries
+    walk recorded but never ran (a return site after a call that doesn't return) are decoded here too. `check`: more
+    rvas to judge the same way (entries a consumer lists that the walk didn't make: from play-throughs, older walks)."""
+    base = w.base
+    entries = set(w.res.entries) | {r for r in check if w.pe.is_code(r)}
     bad: dict[int, str] = dict(w.res.bad_sites)
     if translator is None:
         for r, ext in w.res.isa_sites.items():   # an extension a translator can't decode (AVX-512, XOP)
@@ -880,10 +884,10 @@ def find_suspects(w: "Walker", translator=None):
     # inside a range but off that alignment came from a wrong branch target or data; it is flagged, never used to
     # stop the walk (a jump table embedded in a range can throw the straight decode off for a few bytes, and a real
     # entry flagged by mistake only costs a translation of its own)
-    aligned = linear_starts(w.pe)
+    aligned = linear_starts(w.pe, w.res.functions)
     in_range = w.pe.function_of
     for e in entries:
-        if e not in aligned and in_range(e) is not None:
+        if e not in aligned:
             bad.setdefault(e, "misaligned")
     # jump tables inside a function's range (MSVC puts a switch's rva table after the code): an entry whose
     # aligned words just after it are rvas into the same function is in a table, whatever the decode says
@@ -937,16 +941,28 @@ def find_suspects(w: "Walker", translator=None):
                 break
 
 
-def linear_starts(pe) -> set[int]:
-    """Instruction starts (rvas) of a straight decode of every .pdata range; an undecodable byte is skipped."""
+def linear_starts(pe, functions=()) -> set[int]:
+    """The definitive alignment: instruction starts (rvas) of a straight decode of the executable sections, cut at
+    every known function start (each .pdata range's begin, fragments included, and of `functions` - rvas the walk
+    found - those outside .pdata ranges: leaf functions). Compiled code is laid out function after function and never overlaps
+    itself, so each piece decodes on its real alignment; an undecodable byte is skipped (padding, an embedded table
+    can throw a piece off for a few bytes)."""
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     out: set[int] = set()
-    for b, e, _ in pe.ranges:
-        pos = b
-        while pos < e:
-            last = pos
-            for addr, size, _m, _o in md.disasm_lite(pe.image[pos:e], pos):
-                out.add(addr)
-                last = addr + size
-            pos = last if last > pos else pos + 1
+    for sec in pe.sections:
+        if not sec.executable:
+            continue
+        lo, hi = sec.rva, min(sec.rva + sec.size, len(pe.image))
+        # a walked function start inside a .pdata range doesn't cut it: the unwind tables are the better word there,
+        # and a wrong branch target the walk took for a function would otherwise look aligned
+        cuts = sorted({lo} | {b for b, _, _ in pe.ranges if lo <= b < hi}
+                      | {f for f in functions if lo <= f < hi and pe.function_of(f) is None})
+        for b, e in zip(cuts, cuts[1:] + [hi]):
+            pos = b
+            while pos < e:
+                last = pos
+                for addr, size, _m, _o in md.disasm_lite(pe.image[pos:e], pos):
+                    out.add(addr)
+                    last = addr + size
+                pos = last if last > pos else pos + 1
     return out
