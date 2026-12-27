@@ -41,3 +41,16 @@ def test_tail_target_has_a_referrer_returns_lacks():
     r = walk.build(_pe())
     assert all(callee != 0x1040 for _, _, callee, _ in r.returns.values())
     assert any(t == 0x1040 for _, _, t in r.edges)
+
+
+def test_call_into_data_is_not_an_edge():
+    # f1 @0x1000: call 0x3000 (a data section) ; ret
+    pe = _pe()
+    img = bytearray(pe.image)
+    img[0x1000:0x1006] = bytes([0xE8, 0xFB, 0x1F, 0x00, 0x00, 0xC3])
+    from gerald.x86.pe import Section
+    pe = PE(path=pe.path, base=pe.base, size=0x4000, entry=pe.entry, timestamp=0,
+            sections=pe.sections + [Section(".rdata", 0x3000, 0x1000, 0x40000000)],
+            image=bytes(img) + bytes(0x2000), functions={0x1000: 0x1006})
+    r = walk.build(pe)
+    assert not any(t == 0x3000 for _, _, t in r.edges)

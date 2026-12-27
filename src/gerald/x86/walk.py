@@ -508,8 +508,10 @@ class Walker:
     def _found(self, st, site: int, t: int, how: str):
         """A target the walk resolved from the instruction at va `site`: queue it and record the edge."""
         st.found.append((t, how))
-        if self.base <= t < self.end:
+        if self.base <= t < self.end and self.pe.is_code(t - self.base):
             self.res.edges.add((site - self.base, how, t - self.base))
+        elif self.base <= t < self.end:   # e.g. a "call" into .rdata: never walked, so not an edge between code
+            self.res.faults[f"{how} into non-code"] = self.res.faults.get(f"{how} into non-code", 0) + 1
 
     def in_function(self, va: int, func: int) -> bool:
         if not (self.base <= va < self.end):
