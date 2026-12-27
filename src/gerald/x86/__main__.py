@@ -20,6 +20,10 @@ Walks an x86-64 PE and writes:
                   tail-indirect, lea and sweep (site = the instruction), and reloc (site = a relocated 8-byte slot,
                   in data or code, that holds the target's address). Map a site to its function with <out>.owners
                   (code) or keep it as a data address (vtables, function-pointer tables)
+  <out>.suspect   "entry reason instruction" for entries whose block decodes into an overlap (an instruction that
+                  starts inside another decoded one: two alignments of the same bytes) or a bad site (undecodable,
+                  or privileged: sti, in, out...): data or a wrong branch target walked as code. Don't trust them
+                  inside one translation of their function
   <out>.summary   counts
 """
 import argparse, collections, json, sys, time
@@ -67,6 +71,10 @@ for slot in p.relocs:
 with open(a.out + ".edges", "w") as f:
     for site, kind, t in sorted(edges):
         f.write(f"{site:#x} {kind} {t:#x}\n")
+with open(a.out + ".suspect", "w") as f:
+    for e in sorted(r.suspect):
+        why, at = r.suspect[e]
+        f.write(f"{e:#x} {why} {at:#x}\n")
 with open(a.out + ".functions", "w") as f:
     for b in sorted(p.functions):
         _, end = p.extent(b)
@@ -82,6 +90,7 @@ summary = {
     "returns": len(r.returns), "noreturn_calls": sum(1 for v in r.returns.values() if v[3]),
     "switches": len(r.switches), "switch_cases": sum(r.switches.values()),
     "unresolved": len(r.unresolved),
+    "suspect": dict(collections.Counter(w for w, _ in r.suspect.values()).most_common()),
     "edges": dict(collections.Counter(k for _, k, _ in edges).most_common()),
     "needs": dict(collections.Counter(r.needs.values()).most_common()),
     "split_functions": split, "fragments": len(p.fragments),

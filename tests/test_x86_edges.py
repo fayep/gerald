@@ -54,3 +54,28 @@ def test_call_into_data_is_not_an_edge():
             image=bytes(img) + bytes(0x2000), functions={0x1000: 0x1006})
     r = walk.build(pe)
     assert not any(t == 0x3000 for _, _, t in r.edges)
+
+
+def test_entry_off_the_pdata_alignment_is_suspect():
+    # f1 @0x1000 (.pdata 0x1000-0x100b): mov rax, imm64 (10 bytes: bytes 1..9 hold an imm) ; ret
+    # a jmp elsewhere into 0x1004 (inside the imm) decodes on another alignment: flagged, 0x1000 is not
+    pe = _pe()
+    img = bytearray(pe.image)
+    img[0x1000:0x100B] = bytes([0x48, 0xB8, 0x90, 0x90, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3])
+    img[0x1020:0x1025] = bytes([0xE9, 0xDF, 0xFF, 0xFF, 0xFF])        # 0x1020: jmp 0x1004
+    pe = PE(path=pe.path, base=pe.base, size=pe.size, entry=pe.entry, timestamp=0, sections=pe.sections,
+            image=bytes(img), functions={0x1000: 0x100B, 0x1020: 0x1025})
+    pe.index_functions()
+    r = walk.build(pe)
+    assert r.suspect.get(0x1004, ("",))[0] in ("misaligned", "overlap")
+    assert 0x1000 not in r.suspect
+
+
+def test_tsx_is_an_extension():
+    pe = _pe()
+    img = bytearray(pe.image)
+    img[0x1000:0x1004] = bytes([0x0F, 0x01, 0xD5, 0xC3])        # xend ; ret
+    pe = PE(path=pe.path, base=pe.base, size=pe.size, entry=pe.entry, timestamp=0, sections=pe.sections,
+            image=bytes(img), functions={0x1000: 0x1004})
+    r = walk.build(pe)
+    assert r.needs.get(0x1000) == "TSX"

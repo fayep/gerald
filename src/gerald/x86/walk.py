@@ -80,6 +80,13 @@ _ARGS = [ux.UC_X86_REG_RCX, ux.UC_X86_REG_RDX, ux.UC_X86_REG_R8, ux.UC_X86_REG_R
 _JCC = {"ja", "jae", "jb", "jbe", "je", "jne", "jg", "jge", "jl", "jle", "jo", "jno", "jp", "jnp",
         "js", "jns", "jrcxz", "jecxz", "loop", "loope", "loopne"}
 _STOP = {"ret", "retf", "int3", "ud2", "hlt", "iretq", "syscall", "sysenter", "ud1", "ud0"}
+# Intel TSX (transactional memory): like AVX-512, used only behind a CPUID check (tbb's lock elision), and a
+# translator without it can't decode it
+_TSX = {"xbegin", "xend", "xabort", "xtest"}
+# instructions a user-mode program never runs: a walk that meets one is decoding data as code
+_PRIVILEGED = {"sti", "cli", "hlt", "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd", "lgdt", "lidt",
+               "lldt", "ltr", "invd", "wbinvd", "rdmsr", "wrmsr", "clts", "swapgs", "sysret", "sysexit", "invlpg",
+               "lmsw", "iretq", "iretd", "iret", "int1", "into"}
 # in-range arm and index count for an unsigned bounds check `cmp idx, N` followed by...
 _BOUND = {"ja": ("fall", 1), "jae": ("fall", 0), "jbe": ("taken", 1), "jb": ("taken", 0)}
 
@@ -144,6 +151,14 @@ class Result:
     # reached by a tail jump or whose address a lea loads had no recorded referrer; consumers walking the call graph
     # (what is reachable from what ran) need every kind. Relocated data pointers are added by the CLI from the PE.
     edges: set = field(default_factory=set)
+    # instruction rva -> why it marks the walk as decoding something that isn't code: undecodable bytes, or an
+    # instruction no user-mode program runs (sti, in, out, ...)
+    bad_sites: dict[int, str] = field(default_factory=dict)
+    # entry rva -> (reason, instruction rva): entries whose block decodes into an overlap (an instruction starting
+    # inside another decoded instruction: two alignments of the same bytes, at most one of them real) or into a
+    # bad site. A translator should not trust them inside a function's multiblock: their decode can disturb the
+    # real blocks around them. Both alignments of an overlap are listed; which one is real is not decided here.
+    suspect: dict[int, tuple[str, int]] = field(default_factory=dict)
 
 
 # An address can be several kinds of entry at once (a return site that is also a branch target). Which one is
@@ -247,7 +262,7 @@ class Walker:
         if i is None:
             return None
         ins = Insn(i.size, i.mnemonic, i.op_str)
-        ins.isa = _extension(code)
+        ins.isa = _extension(code) or ("TSX" if i.mnemonic in _TSX else "")
         try:
             ins.writes = frozenset(_PARENT.get(r, r) for r in i.regs_access()[1])
         except capstone.CsError:
@@ -364,7 +379,10 @@ class Walker:
         self.res.insns += 1
         ins = self.decode(va)
         if ins is None:
+            self.res.bad_sites.setdefault(va - self.base, "undecodable")
             raise _Stop("undecodable")
+        if ins.mnem in _PRIVILEGED:
+            self.res.bad_sites.setdefault(va - self.base, f"privileged {ins.mnem}")
         if ins.isa:
             self.res.isa_sites[va - self.base] = ins.isa
         if ins.writes is None:
@@ -800,6 +818,7 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
         if log and n % 5000 == 0:
             print(f"[gerald-x86] {n} functions, {len(w.res.entries)} entries, {len(work)} queued, "
                   f"{w.res.insns} insns, {time.time() - t0:.0f}s", file=log, flush=True)
+    find_suspects(w)
     # each extension site tags the block that holds it: the nearest entry at or below (a block ends at control
     # flow, and whatever follows control flow is an entry of its own)
     starts = sorted(w.res.entries)
@@ -808,3 +827,97 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
         if i >= 0:
             w.res.needs[starts[i]] = ext
     return w.res
+
+
+def find_suspects(w: "Walker"):
+    """Fill w.res.suspect: every entry whose straight-line run (from the entry through its instructions until
+    control flow or 256 instructions, through later entries it falls into) holds an overlapping instruction, a bad
+    site, or an instruction needing an extension a translator lacks (AVX-512, XOP). Blocks the
+    walk recorded but never ran (a return site after a call that doesn't return) are decoded here too."""
+    base, entries = w.base, w.res.entries
+    bad: dict[int, str] = dict(w.res.bad_sites)
+    for r, ext in w.res.isa_sites.items():   # an extension a translator can't decode (AVX-512, XOP)
+        bad.setdefault(r, ext.lower())
+    blocks: dict[int, list[int]] = {}
+    for e in entries:
+        r, run = e, []
+        for _ in range(256):
+            va = r + base
+            try:
+                head = bytes(w.uc.mem_read(va, 2))
+            except UcError:
+                bad.setdefault(r, "undecodable"); run.append(r); break
+            if head == b"\0\0":
+                bad.setdefault(r, "zeros"); run.append(r); break     # FEX ends a non-entry block at two zero bytes
+            ins = w.decode(va)
+            run.append(r)
+            if ins is None:
+                bad.setdefault(r, "undecodable"); break
+            if ins.mnem in _PRIVILEGED:
+                bad.setdefault(r, f"privileged {ins.mnem}")
+            if ins.isa:
+                bad.setdefault(r, ins.isa.lower())
+            if ins.kind in ("jmp", "jcc", "stop"):
+                break
+            r += ins.size   # straight on, into the next entry's block too: falling through into bad code is bad
+        blocks[e] = run
+    # The definitive alignment: compiled code doesn't overlap itself, so a straight decode of each .pdata range
+    # (a function or fragment, exact bounds from the unwind tables) gives its real instruction starts. An entry
+    # inside a range but off that alignment came from a wrong branch target or data; it is flagged, never used to
+    # stop the walk (a jump table embedded in a range can throw the straight decode off for a few bytes, and a real
+    # entry flagged by mistake only costs a translation of its own)
+    aligned = linear_starts(w.pe)
+    in_range = w.pe.function_of
+    for e in entries:
+        if e not in aligned and in_range(e) is not None:
+            bad.setdefault(e, "misaligned")
+    # jump tables inside a function's range (MSVC puts a switch's rva table after the code): an entry whose
+    # aligned words just after it are rvas into the same function is in a table, whatever the decode says
+    img, n = w.pe.image, len(w.pe.image)
+    def rva_in(at, f):
+        if at + 4 > n:
+            return False
+        v = struct.unpack_from("<I", img, at)[0]
+        return in_range(v) == f and v != at
+    for e in entries:
+        f = in_range(e)
+        if f is None:
+            continue
+        a4 = e & ~3
+        if (rva_in(a4, f) and rva_in(a4 + 4, f)) or (rva_in(a4 + 4, f) and rva_in(a4 + 8, f)):
+            bad.setdefault(e, "table")
+    # overlap: an instruction start strictly inside another decoded instruction. Inside .pdata ranges only the
+    # side off the straight decode is wrong; elsewhere neither side can be told apart, so both are flagged
+    dec = w.decoded
+    for va, ins in list(dec.items()):
+        if not (w.base <= va < w.end):
+            continue
+        for inner in range(va + 1, va + ins.size):
+            if inner in dec:
+                o, i = va - base, inner - base
+                if in_range(o) is not None and (o in aligned) != (i in aligned):
+                    wrong, right = (i, o) if o in aligned else (o, i)
+                    bad.setdefault(wrong, f"overlap with {right:#x}")
+                else:
+                    bad.setdefault(o, f"overlap with {i:#x}")
+                    bad.setdefault(i, f"overlap with {o:#x}")
+    for e, run in blocks.items():
+        for r in run:
+            if r in bad:
+                w.res.suspect[e] = (bad[r].split()[0], r)
+                break
+
+
+def linear_starts(pe) -> set[int]:
+    """Instruction starts (rvas) of a straight decode of every .pdata range; an undecodable byte is skipped."""
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    out: set[int] = set()
+    for b, e, _ in pe.ranges:
+        pos = b
+        while pos < e:
+            last = pos
+            for addr, size, _m, _o in md.disasm_lite(pe.image[pos:e], pos):
+                out.add(addr)
+                last = addr + size
+            pos = last if last > pos else pos + 1
+    return out
