@@ -88,3 +88,39 @@ def test_opmask_is_avx512():
     pe = PE(path=pe.path, base=pe.base, size=pe.size, entry=pe.entry, timestamp=0, sections=pe.sections,
             image=bytes(img), functions={0x1000: 0x1005})
     assert walk.build(pe).needs.get(0x1000) == "AVX-512"
+
+
+class _Translator:
+    """Stands in for fexcheck: rejects the given rvas."""
+    def __init__(self, no):
+        self.no = no
+    def __str__(self):
+        return "test"
+    def rejected(self, rvas):
+        return {r: "invalid" for r in rvas if r in self.no}
+
+
+def test_translator_replaces_the_encoding_guess():
+    # xend (TSX by encoding) the translator accepts: no needs; a plain nop it rejects: needs
+    pe = _pe()
+    img = bytearray(pe.image)
+    img[0x1000:0x1004] = bytes([0x0F, 0x01, 0xD5, 0xC3])        # f1: xend ; ret
+    img[0x1010:0x1012] = bytes([0x90, 0xC3])                    # f2: nop ; ret
+    pe = PE(path=pe.path, base=pe.base, size=pe.size, entry=pe.entry, timestamp=0, sections=pe.sections,
+            image=bytes(img), functions={0x1000: 0x1004, 0x1010: 0x1012})
+    r = walk.build(pe, translator=_Translator({0x1010}))
+    assert 0x1000 not in r.needs and r.needs.get(0x1010) == "FEX-invalid"
+    assert r.translator == "test" and 0x1010 in r.suspect
+
+
+def test_data_export_is_not_walked():
+    # an export at 0x1800, in a data section, holding bytes that decode (push rdx ; ret)
+    pe = _pe()
+    img = bytearray(pe.image)
+    img[0x1800:0x1802] = bytes([0x52, 0xC3])
+    pe = PE(path=pe.path, base=pe.base, size=pe.size, entry=pe.entry, timestamp=0,
+            sections=[Section(".text", 0x1000, 0x800, IMAGE_SCN_MEM_EXECUTE | 0x40000000),
+                      Section(".data", 0x1800, 0x800, 0x40000000)],
+            image=bytes(img), functions=dict(pe.functions), exports={0x1800: "data_object"})
+    r = walk.build(pe)
+    assert 0x1800 not in r.entries

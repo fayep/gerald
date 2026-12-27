@@ -145,6 +145,7 @@ class Result:
     # program picks its paths by CPUID; a translator without it can't decode it either
     needs: dict[int, str] = field(default_factory=dict)
     isa_sites: dict[int, str] = field(default_factory=dict)    # instruction rva -> extension, as the walk met them
+    translator: str = ""    # who decided the extension sites: a translator asked (fexcheck <features>), or encoding
     insns: int = 0
     # every code-to-code reference the walk resolved, as (site rva, kind, target rva): call, icall, tail, cond-tail,
     # tail-ptr, tail-indirect, lea, sweep (a call found by the gap sweep). <out>.returns keeps calls only, so a function
@@ -334,7 +335,7 @@ class Walker:
         return None, "?"
 
     def add_entry(self, va: int, why: str):
-        if self.base <= va < self.end:
+        if self.base <= va < self.end and self.pe.is_code(va - self.base):
             rva = va - self.base
             self.res.kinds.setdefault(rva, set()).add(why)
             if why == "function":
@@ -378,6 +379,8 @@ class Walker:
             raise _Stop("joined")
         st.done.add(va)
         self.res.insns += 1
+        if not self.pe.is_code(va - self.base):
+            raise _Stop("non-code")    # ran off the end of .text, or a branch into data
         ins = self.decode(va)
         if ins is None:
             self.res.bad_sites.setdefault(va - self.base, "undecodable")
@@ -784,13 +787,22 @@ class _FuncState:
 
 
 def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = None,
-          max_insns: int = 200_000, log=sys.stderr, extra_seeds: list[int] | None = None) -> Result:
+          max_insns: int = 200_000, log=sys.stderr, extra_seeds: list[int] | None = None,
+          translator=None) -> Result:
     """Walk from `seeds` (VAs; default: every .pdata function, export, entry and address-taken
-    pointer) until no new function turns up. Returns the block-entry map."""
+    pointer) until no new function turns up. Returns the block-entry map.
+
+    translator (fexcheck.FexCheck): asked which decoded instructions it would not translate; those, and only
+    those, are the extension sites behind .needs and .suspect. Without one, extensions are told by encoding
+    (EVEX, XOP, opmask, TSX), which is what FEX lacks today but is a guess about it."""
     w = Walker(pe, max_insns)
     if seeds is None:
         seeds = sorted({pe.base + r for r in pe.functions} | {pe.base + r for r in pe.exports}
                        | {pe.base + pe.entry} | {pe.base + r for r in pe.code_pointers()})
+    # only code is walked: a DLL exports data too (msvcp's std::cout, in .data), and walking that as code makes
+    # entries no translator will take (FEX: NoExec)
+    seeds = [s for s in seeds if pe.is_code(s - pe.base)]
+    extra_seeds = [s for s in (extra_seeds or []) if pe.is_code(s - pe.base)]
     queued = set(seeds)
     work = deque(sorted(seeds))
     # extra_seeds (VAs, e.g. entries a runtime was seen to enter): after the walk from the defaults, each one the
@@ -819,7 +831,7 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
         if log and n % 5000 == 0:
             print(f"[gerald-x86] {n} functions, {len(w.res.entries)} entries, {len(work)} queued, "
                   f"{w.res.insns} insns, {time.time() - t0:.0f}s", file=log, flush=True)
-    find_suspects(w)
+    find_suspects(w, translator)
     # each extension site tags the block that holds it: the nearest entry at or below (a block ends at control
     # flow, and whatever follows control flow is an entry of its own)
     starts = sorted(w.res.entries)
@@ -830,15 +842,16 @@ def build(pe: PE, seeds: list[int] | None = None, max_functions: int | None = No
     return w.res
 
 
-def find_suspects(w: "Walker"):
+def find_suspects(w: "Walker", translator=None):
     """Fill w.res.suspect: every entry whose straight-line run (from the entry through its instructions until
     control flow or 256 instructions, through later entries it falls into) holds an overlapping instruction, a bad
     site, or an instruction needing an extension a translator lacks (AVX-512, XOP). Blocks the
     walk recorded but never ran (a return site after a call that doesn't return) are decoded here too."""
     base, entries = w.base, w.res.entries
     bad: dict[int, str] = dict(w.res.bad_sites)
-    for r, ext in w.res.isa_sites.items():   # an extension a translator can't decode (AVX-512, XOP)
-        bad.setdefault(r, ext.lower())
+    if translator is None:
+        for r, ext in w.res.isa_sites.items():   # an extension a translator can't decode (AVX-512, XOP)
+            bad.setdefault(r, ext.lower())
     blocks: dict[int, list[int]] = {}
     for e in entries:
         r, run = e, []
@@ -856,7 +869,7 @@ def find_suspects(w: "Walker"):
                 bad.setdefault(r, "undecodable"); break
             if ins.mnem in _PRIVILEGED:
                 bad.setdefault(r, f"privileged {ins.mnem}")
-            if ins.isa:
+            if ins.isa and translator is None:
                 bad.setdefault(r, ins.isa.lower())
             if ins.kind in ("jmp", "jcc", "stop"):
                 break
@@ -887,7 +900,22 @@ def find_suspects(w: "Walker"):
         a4 = e & ~3
         if (rva_in(a4, f) and rva_in(a4 + 4, f)) or (rva_in(a4 + 4, f) and rva_in(a4 + 8, f)):
             bad.setdefault(e, "table")
-    # overlap: an instruction start strictly inside another decoded instruction. Inside .pdata ranges only the
+    if translator is not None:
+        # the translator's word replaces the encoding guess: every instruction decoded here (walked, or met in the
+        # straight runs above) is asked about; those it rejects are the extension sites, labelled by encoding
+        # where that names one
+        dec_rvas = [va - base for va in w.decoded if w.base <= va < w.end]
+        no = translator.rejected(dec_rvas)
+        guess = dict(w.res.isa_sites)
+        w.res.isa_sites.clear()
+        for r, status in no.items():
+            ins = w.decoded.get(r + base)
+            label = (ins.isa if ins is not None and ins.isa else "") or guess.get(r) or f"FEX-{status}"
+            w.res.isa_sites[r] = label
+            bad.setdefault(r, label.lower())
+        w.res.translator = str(translator)
+    else:
+        w.res.translator = "encoding"
     # side off the straight decode is wrong; elsewhere neither side can be told apart, so both are flagged
     dec = w.decoded
     for va, ins in list(dec.items()):

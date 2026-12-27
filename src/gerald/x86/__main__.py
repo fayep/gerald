@@ -26,7 +26,7 @@ Walks an x86-64 PE and writes:
                   inside one translation of their function
   <out>.summary   counts
 """
-import argparse, collections, json, sys, time
+import argparse, collections, json, os, sys, time
 from gerald.x86 import pe as pe_mod, walk
 
 ap = argparse.ArgumentParser()
@@ -34,13 +34,26 @@ ap.add_argument("image")
 ap.add_argument("out")
 ap.add_argument("--max-functions", type=int)
 ap.add_argument("--max-insns", type=int, default=200_000)
+ap.add_argument("--fexcheck", default="auto",
+                help="ask FEX's decoder (native/fexcheck) which instructions it translates: a path, 'auto' (build/"
+                     "fexcheck when it and the host features are there) or 'no' (tell extensions by encoding)")
+ap.add_argument("--hostfeatures", help="the target's FEX host-feature bits (hex), as FEX_HOSTFEATURES")
 ap.add_argument("--seeds", help="file of extra entry rvas (hex, first field per line): any the walk never reaches is "
                 "walked as a function, e.g. entries a runtime was seen to use")
 a = ap.parse_args()
 t0 = time.time()
 p = pe_mod.load(a.image)
 extra = [p.base + int(l.split()[0], 16) for l in open(a.seeds) if l.strip()] if a.seeds else None
-r = walk.build(p, max_functions=a.max_functions, max_insns=a.max_insns, extra_seeds=extra)
+tr = None
+if a.fexcheck != "no":
+    from . import fexcheck
+    hf = a.hostfeatures or os.environ.get("FEX_HOSTFEATURES")
+    exe = fexcheck.DEFAULT if a.fexcheck == "auto" else a.fexcheck
+    if hf and os.access(exe, os.X_OK):
+        tr = fexcheck.FexCheck(a.image, hf, exe)
+    elif a.fexcheck != "auto":
+        sys.exit(f"--fexcheck {a.fexcheck}: needs the binary and --hostfeatures (or FEX_HOSTFEATURES)")
+r = walk.build(p, max_functions=a.max_functions, max_insns=a.max_insns, extra_seeds=extra, translator=tr)
 with open(a.out + ".entries", "w") as f:
     for rva in sorted(r.entries):
         f.write(f"{rva:#x} {r.entries[rva]}\n")
@@ -90,6 +103,7 @@ summary = {
     "returns": len(r.returns), "noreturn_calls": sum(1 for v in r.returns.values() if v[3]),
     "switches": len(r.switches), "switch_cases": sum(r.switches.values()),
     "unresolved": len(r.unresolved),
+    "translator": r.translator,
     "suspect": dict(collections.Counter(w for w, _ in r.suspect.values()).most_common()),
     "edges": dict(collections.Counter(k for _, k, _ in edges).most_common()),
     "needs": dict(collections.Counter(r.needs.values()).most_common()),
