@@ -139,6 +139,11 @@ class Result:
     needs: dict[int, str] = field(default_factory=dict)
     isa_sites: dict[int, str] = field(default_factory=dict)    # instruction rva -> extension, as the walk met them
     insns: int = 0
+    # every code-to-code reference the walk resolved, as (site rva, kind, target rva): call, icall, tail, cond-tail,
+    # tail-ptr, tail-indirect, lea, sweep (a call found by the gap sweep). <out>.returns keeps calls only, so a function
+    # reached by a tail jump or whose address a lea loads had no recorded referrer; consumers walking the call graph
+    # (what is reachable from what ran) need every kind. Relocated data pointers are added by the CLI from the PE.
+    edges: set = field(default_factory=set)
 
 
 # An address can be several kinds of entry at once (a return site that is also a branch target). Which one is
@@ -406,7 +411,7 @@ class Walker:
         if k == "lea":
             t = ins.imm
             if self.base <= t < self.end and self.pe.is_code(t - self.base) and self.plausible_function(t):
-                st.found.append((t, "lea"))
+                self._found(st, va, t, "lea")
             st.last_cmp = None
             return
         if k == "stop":
@@ -417,7 +422,7 @@ class Walker:
             if t is None:
                 raise _Stop("jcc?")
             if not self.in_function(t, st.func):
-                st.found.append((t, "cond-tail"))
+                self._found(st, va, t, "cond-tail")
             else:
                 self.add_entry(t, "branch")
                 st.queue(t, uc)
@@ -444,7 +449,7 @@ class Walker:
                     self.res.unresolved.setdefault(va - self.base, f"call {ins.ops} ({how}, live={t:#x})" if t is not None else f"call {ins.ops} ({how})")
                     t = None
             if t is not None and how != "import":
-                st.found.append((t, how))
+                self._found(st, va, t, how)
             # skip the callee: execution resumes at the return site with the volatile registers unknown
             self.add_entry(nxt, "return-site")
             noreturn = self.owner(nxt - self.base) not in (None, st.owner) or nxt - self.base in self.func_starts
@@ -467,7 +472,7 @@ class Walker:
         if ins.imm is not None:
             t = ins.imm
             if not self.in_function(t, st.func):
-                st.found.append((t, "tail"))
+                self._found(st, va, t, "tail")
                 raise _Stop("tail")
             self.add_entry(t, "branch")
             if t in st.done:
@@ -487,7 +492,7 @@ class Walker:
             st.switch_at = va
             raise _Stop("switch")
         if t is not None and how == "rip-mem" and self.plausible_function(t):
-            st.found.append((t, "tail-ptr"))
+            self._found(st, va, t, "tail-ptr")
             raise _Stop("tail")
         # a bounds check nearby makes it a switch only if the jmp can index a table: a register, or memory with an
         # index register. `jmp [rax + 0x2c0]` after an unrelated compare is a virtual tail call, not a switch
@@ -495,10 +500,16 @@ class Walker:
             st.switch_at = va
             raise _Stop("switch")
         if t is not None and self.plausible_function(t):
-            st.found.append((t, "tail-indirect"))
+            self._found(st, va, t, "tail-indirect")
             raise _Stop("tail")
         self.res.unresolved.setdefault(va - self.base, f"jmp {ins.ops} ({how}, live={t:#x})" if t is not None else f"jmp {ins.ops} ({how})")
         raise _Stop("indirect-jmp")
+
+    def _found(self, st, site: int, t: int, how: str):
+        """A target the walk resolved from the instruction at va `site`: queue it and record the edge."""
+        st.found.append((t, how))
+        if self.base <= t < self.end:
+            self.res.edges.add((site - self.base, how, t - self.base))
 
     def in_function(self, va: int, func: int) -> bool:
         if not (self.base <= va < self.end):
@@ -715,6 +726,8 @@ class Walker:
                             self.add_entry(nxt, "return-site")
                             callee = ins.imm - self.base if ins.imm is not None and self.base <= ins.imm < self.end else None
                             self.res.returns[rva] = (va - self.base, "sweep", callee, False)
+                            if callee is not None:
+                                self.res.edges.add((va - self.base, "sweep", callee))
                             self.res.faults["sweep return-site"] = self.res.faults.get("sweep return-site", 0) + 1
                     covered.add(va)
                     va = nxt

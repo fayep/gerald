@@ -16,6 +16,10 @@ Walks an x86-64 PE and writes:
   <out>.needs     "rva extension" per entry whose block holds an AVX-512 (EVEX) or XOP instruction: code a program
                   that picks paths by CPUID never runs on a CPU that doesn't report the extension (and a translator
                   without it can't decode); listed so a consumer can leave it out or not count it as missing
+  <out>.edges     "site kind target" for every code reference: the walk's call, icall, tail, cond-tail, tail-ptr,
+                  tail-indirect, lea and sweep (site = the instruction), and reloc (site = a relocated 8-byte slot,
+                  in data or code, that holds the target's address). Map a site to its function with <out>.owners
+                  (code) or keep it as a data address (vtables, function-pointer tables)
   <out>.summary   counts
 """
 import argparse, collections, json, sys, time
@@ -54,6 +58,15 @@ with open(a.out + ".owners", "w") as f:
 with open(a.out + ".needs", "w") as f:
     for rva in sorted(r.needs):
         f.write(f"{rva:#x} {r.needs[rva]}\n")
+edges = set(r.edges)
+for slot in p.relocs:
+    if slot + 8 <= p.size:
+        t = p.u64(slot) - p.base
+        if 0 <= t < p.size and p.is_code(t):
+            edges.add((slot, "reloc", t))
+with open(a.out + ".edges", "w") as f:
+    for site, kind, t in sorted(edges):
+        f.write(f"{site:#x} {kind} {t:#x}\n")
 with open(a.out + ".functions", "w") as f:
     for b in sorted(p.functions):
         _, end = p.extent(b)
@@ -69,6 +82,7 @@ summary = {
     "returns": len(r.returns), "noreturn_calls": sum(1 for v in r.returns.values() if v[3]),
     "switches": len(r.switches), "switch_cases": sum(r.switches.values()),
     "unresolved": len(r.unresolved),
+    "edges": dict(collections.Counter(k for _, k, _ in edges).most_common()),
     "needs": dict(collections.Counter(r.needs.values()).most_common()),
     "split_functions": split, "fragments": len(p.fragments),
     "cold_fragments": sum(1 for b, (e, o) in p.fragments.items() if not (p.extent(o)[0] <= b < p.extent(o)[1])),

@@ -1,0 +1,43 @@
+"""gerald.x86: every code reference becomes an edge (site, kind, target). Regression for the 7th Guest cut: a
+function reached only by a tail jump (exe+0xac9ac0, from two `jmp rel32` thunks) had no recorded referrer, because
+.returns keeps calls only, so a reachability pass from what ran dropped it.
+"""
+from __future__ import annotations
+
+from gerald.x86 import walk
+from gerald.x86.pe import PE, Section, IMAGE_SCN_MEM_EXECUTE
+
+BASE = 0x140000000
+
+# f1 @0x1000: lea rcx,[rip+x] -> f3 ; call f2 ; jmp f4          f2 @0x1020: ret   f3 @0x1030: ret   f4 @0x1040: ret
+CODE = {
+    0x1000: bytes([0x48, 0x8D, 0x0D, 0x29, 0x00, 0x00, 0x00,   # 0x1000 lea rcx, [rip+0x29] -> 0x1030
+                   0xE8, 0x14, 0x00, 0x00, 0x00,               # 0x1007 call 0x1020
+                   0xE9, 0x2F, 0x00, 0x00, 0x00]),             # 0x100c jmp  0x1040 (tail)
+    0x1020: bytes([0xC3]),
+    0x1030: bytes([0xC3]),
+    0x1040: bytes([0xC3]),
+}
+
+
+def _pe() -> PE:
+    size = 0x2000
+    img = bytearray(size)
+    for rva, b in CODE.items():
+        img[rva:rva + len(b)] = b
+    return PE(path="synthetic", base=BASE, size=size, entry=0x1000, timestamp=0,
+              sections=[Section(".text", 0x1000, 0x1000, IMAGE_SCN_MEM_EXECUTE | 0x40000000)],
+              image=bytes(img), functions={0x1000: 0x1011, 0x1020: 0x1021})
+
+
+def test_call_tail_and_lea_are_edges():
+    r = walk.build(_pe())
+    assert (0x1007, "call", 0x1020) in r.edges
+    assert (0x100C, "tail", 0x1040) in r.edges
+    assert (0x1000, "lea", 0x1030) in r.edges
+
+
+def test_tail_target_has_a_referrer_returns_lacks():
+    r = walk.build(_pe())
+    assert all(callee != 0x1040 for _, _, callee, _ in r.returns.values())
+    assert any(t == 0x1040 for _, _, t in r.edges)
