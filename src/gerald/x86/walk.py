@@ -262,7 +262,8 @@ class Walker:
         if i is None:
             return None
         ins = Insn(i.size, i.mnemonic, i.op_str)
-        ins.isa = _extension(code) or ("TSX" if i.mnemonic in _TSX else "")
+        ins.isa = _extension(code) or ("TSX" if i.mnemonic in _TSX else "") or \
+            ("AVX-512" if i.mnemonic[0] == "k" else "")   # opmask ops (kmovd, kxorw, ktestb): VEX, no 0x62 prefix
         try:
             ins.writes = frozenset(_PARENT.get(r, r) for r in i.regs_access()[1])
         except capstone.CsError:

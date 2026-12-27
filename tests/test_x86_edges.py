@@ -79,3 +79,12 @@ def test_tsx_is_an_extension():
             image=bytes(img), functions={0x1000: 0x1004})
     r = walk.build(pe)
     assert r.needs.get(0x1000) == "TSX"
+
+
+def test_opmask_is_avx512():
+    pe = _pe()
+    img = bytearray(pe.image)
+    img[0x1000:0x1005] = bytes([0xC5, 0xFB, 0x93, 0xC1, 0xC3])   # kmovd eax, k1 ; ret
+    pe = PE(path=pe.path, base=pe.base, size=pe.size, entry=pe.entry, timestamp=0, sections=pe.sections,
+            image=bytes(img), functions={0x1000: 0x1005})
+    assert walk.build(pe).needs.get(0x1000) == "AVX-512"
